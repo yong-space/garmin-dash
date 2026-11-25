@@ -48,7 +48,7 @@ The parts don't import each other; the cache file is the only thing sync and the
 - **Run types** (run heatmap, and the daily run columns): each run is classified from its Garmin summary, in this order:
   1. **Long:** 12 km or more, and at least 65% of the longest non-race run in the 28 days before, whatever the pace or structure (a half marathon race is long, and still gets its race star). The second part raises the bar late in a training block, so a 12 km base run a few days after a 20 km long run isn't long, while early in a block 12 km still is. Only earlier days count, so a run's type doesn't change as later runs come in, or with the range shown; races are left out so one doesn't raise the bar for the month after it.
   2. **Intervals:** a workout with rest or recovery splits that reached HR zone 4 at all (or has no heart rate data; an easy structured run that never left zones 1–3 falls through to tempo or base); or a structured workout (warm-up/cool-down splits) with at least 20% of the time in HR zones 4–5.
-  3. **Tempo:** at least 50% of the time in zones 3–5 (threshold sessions included).
+  3. **Tempo:** at least 45% of the time in zones 3–5 (threshold sessions included). It's under half so that easy warm-up, cool-down and recovery time doesn't push a tempo or hill session down to base.
   4. **Base:** everything else.
 
   The thresholds are constants at the top of `api/metrics.py`.

@@ -143,7 +143,9 @@ class RunTypeTest(unittest.TestCase):
         self.assertEqual(run_type(run(10, [5, 15, 75, 5, 0])), "tempo")
         self.assertEqual(run_type(run(8.5, [5, 10, 20, 40, 25])), "tempo")  # threshold counts as tempo
         self.assertEqual(run_type(run(8, [20, 70, 10, 0, 0])), "base")
-        self.assertEqual(run_type(run(9, [35, 17, 45, 3, 0])), "base")  # just under half in zones 3-5
+        self.assertEqual(run_type(run(9, [38, 18, 41, 3, 0])), "base")  # just under 45% in zones 3-5
+        self.assertEqual(run_type(run(9, [35, 20, 42, 3, 0])), "tempo")  # exactly 45% counts
+        self.assertEqual(run_type(run(10.6, [500, 1440, 1623, 150, 8])), "tempo")  # hills with easy recoveries: 48%
 
     def test_no_heart_rate_is_base(self):
         self.assertEqual(run_type(run(5, [0, 0, 0, 0, 0])), "base")

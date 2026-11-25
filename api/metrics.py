@@ -26,7 +26,8 @@ LONG_RUN_LOOKBACK_DAYS = 28  # rises late in a training block (a 12 km base run 
 REST_SPLITS = {"INTERVAL_REST", "INTERVAL_RECOVERY"}  # repeated efforts with rests: an interval set, unless easy
 WORKOUT_SPLITS = REST_SPLITS | {"INTERVAL_WARMUP", "INTERVAL_COOLDOWN"}  # any structured workout
 INTERVALS_MIN_HARD = 0.20  # a structured workout with this share of time in HR zones 4-5 is intervals
-TEMPO_MIN_MODERATE = 0.50  # otherwise this share in zones 3-5 is tempo (threshold included); the rest is base
+TEMPO_MIN_MODERATE = 0.45  # otherwise this share in zones 3-5 is tempo (threshold included); the rest is base.
+# Under half, so warm-up, cool-down and recoveries (hill repeats, say) in zones 1-2 don't drag a tempo session to base
 
 
 def is_race(activity):
