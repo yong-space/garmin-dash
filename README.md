@@ -149,10 +149,10 @@ python3 -m api --cache demo/garmin_cache.json --lactate-threshold demo/lactate_t
 
 | Command | Flags (defaults) |
 |---|---|
-| `python3 -m sync` | `--cache garmin_cache.json`, `--refetch-activities START [END]` |
+| `python3 -m sync` | `--cache garmin_cache.json`, `--refetch-activities START [END]`, `--refetch-weight START [END]` |
 | `python3 -m api` | `--cache garmin_cache.json`, `--lactate-threshold lactate_threshold.csv`, `--host 127.0.0.1`, `--port 8081`, `--static DIR` |
 
-To fetch some days' activities again, replacing what's cached (after editing an activity in Garmin Connect, say, or adding a field to `KEEP`), add `--refetch-activities 2025-06-01`, or a `START END` pair for a range of days, inclusive. Other sources and other days are left as they are.
+To fetch some days' activities again, replacing what's cached (after editing an activity in Garmin Connect, say, or adding a field to `KEEP`), add `--refetch-activities 2025-06-01`, or a `START END` pair for a range of days, inclusive. `--refetch-weight` does the same for weigh-ins (after deleting or correcting one), and the two can be combined. Other sources and other days are left as they are.
 
 The first sync downloads five years, about a hundred requests at 2 seconds apart, so allow several minutes; later ones are quick. If it is interrupted, the next run resumes where it stopped. To force a full refetch, delete the cache file. `garmin_cache.json` is gitignored.
 
@@ -258,6 +258,7 @@ kubectl exec deploy/garmin-dash -- python -m sync --cache /data/garmin_cache.jso
 kubectl exec deploy/garmin-dash -- rm /data/garmin_cache.json   # force a full refetch on the next sync
 kubectl cp lactate_threshold.csv "$(kubectl get pod -l app=garmin-dash -o name | head -1 | cut -d/ -f2)":/data/lactate_threshold.csv   # upload the threshold CSV (picked up without a restart)
 kubectl exec deploy/garmin-dash -- python -m sync --cache /data/garmin_cache.json --refetch-activities 2025-06-01   # refetch one day's activities (or START END)
+kubectl exec deploy/garmin-dash -- python -m sync --cache /data/garmin_cache.json --refetch-weight 2025-06-01 2025-06-30   # refetch weigh-ins for a range
 ```
 
 To change the sync interval, edit `REFRESH_SECONDS` in `k8s/garmin-dash.yaml` and push.

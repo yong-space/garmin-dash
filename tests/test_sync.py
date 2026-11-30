@@ -102,12 +102,38 @@ class BackfillTest(unittest.TestCase):
         cache["sleep"]["2026-01-10"] = {"sleepTimeSeconds": 1}
 
         api.calls.clear()
-        sync(api, cache, start, end, log=lambda m: None, refetch_activities=(date(2026, 1, 10), date(2026, 1, 11)))
+        sync(api, cache, start, end, log=lambda m: None, refetch={"activities": (date(2026, 1, 10), date(2026, 1, 11))})
         self.assertIn(("activities", date(2026, 1, 10), date(2026, 1, 11)), api.calls)
         self.assertFalse([c for c in api.calls if c[0] != "activities" and c[1] < date(2026, 2, 28)])  # only activities
         self.assertEqual(cache["activities"]["2026-01-10"][0]["activityId"], 1)  # the stale entry is replaced
         self.assertEqual(cache["activities"]["2026-01-11"], [])
         self.assertEqual(cache["sleep"]["2026-01-10"], {"sleepTimeSeconds": 1})  # other sources untouched
+
+    def test_refetch_weight_replaces_and_clears_weigh_ins_in_that_range(self):
+        class Deleted(FakeGarmin):
+            def weight(self, start, end):  # the 2026-01-11 weigh-in was deleted in Garmin Connect
+                return [w for w in super().weight(start, end) if w["calendarDate"] != "2026-01-11"]
+
+        api, cache = FakeGarmin(), load_cache("/nonexistent/cache.json")
+        start, end = date(2026, 1, 1), date(2026, 3, 1)
+        sync(api, cache, start, end, log=lambda m: None)
+        for d in ("2026-01-10", "2026-01-11", "2026-01-12"):
+            cache["weight"][d] = {"weight": 99000}
+        cache["activities"]["2026-01-10"] = [{"activityId": 9}]
+
+        api = Deleted()
+        sync(api, cache, start, end, log=lambda m: None, refetch={"weight": (date(2026, 1, 10), date(2026, 1, 11))})
+        self.assertIn(("weight", date(2026, 1, 10), date(2026, 1, 11)), api.calls)
+        self.assertEqual(cache["weight"]["2026-01-10"], {"weight": 72000, "bodyFat": 18.0})
+        self.assertIsNone(cache["weight"]["2026-01-11"])
+        self.assertEqual(cache["weight"]["2026-01-12"], {"weight": 99000})  # outside the range
+        self.assertEqual(cache["activities"]["2026-01-10"], [{"activityId": 9}])  # other sources untouched
+
+        sync(api, cache, start, end, log=lambda m: None,
+             refetch={"weight": (date(2026, 1, 12), date(2026, 1, 12)),
+                      "activities": (date(2026, 1, 10), date(2026, 1, 10))})
+        self.assertEqual(cache["weight"]["2026-01-12"], {"weight": 72000, "bodyFat": 18.0})
+        self.assertEqual(cache["activities"]["2026-01-10"][0]["activityId"], 1)
 
     def test_saves_after_every_chunk(self):
         api, cache = FakeGarmin(), load_cache("/nonexistent/cache.json")
@@ -166,7 +192,7 @@ class RefreshTest(unittest.TestCase):
 
             api = FakeGarmin()
             refresh(path, api, date(2026, 3, 1), log=lambda m: None,
-                    refetch_activities=(date(2025, 6, 1), date(2025, 6, 1)))
+                    refetch={"activities": (date(2025, 6, 1), date(2025, 6, 1))})
             self.assertIn(("activities", date(2025, 6, 1), date(2025, 6, 1)), api.calls)
             self.assertEqual(load_cache(path)["activities"]["2025-06-01"][0]["activityId"], 1)
 

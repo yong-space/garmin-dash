@@ -124,22 +124,22 @@ def plan(cache, api, start, end, refresh_from):
     return [w[2] for w in work]
 
 
-def sync(api, cache, start, end, log=print, save=lambda: None, refetch_activities=None):
+def sync(api, cache, start, end, log=print, save=lambda: None, refetch=None):
     """Fill `cache` (see cache.py) for [start, end] from `api` (a client.Garmin or anything shaped like it).
 
     Days before `start` are dropped first (see tidy). Each chunk is fetched before its days are marked, then save() is called (once at the end if nothing was
     due), so a failure leaves the cache holding exactly the chunks that completed. The failure itself is raised.
 
-    refetch_activities, a (first, last) pair of dates, drops those days' activities first so they're fetched again,
-    e.g. after editing an activity in Garmin Connect. If the sync fails before reaching them, they stay missing, so
-    the next sync fetches them anyway.
+    refetch, {source: (first, last)} with inclusive dates, drops those days of each source first so they're fetched
+    again, e.g. after editing an activity or weigh-in in Garmin Connect. If the sync fails before reaching them, they
+    stay missing, so the next sync fetches them anyway.
     """
     refresh_from = end - timedelta(days=REFRESH_DAYS - 1)
     cache["profile"] = slim("profile", api.profile_settings())
     tidy(cache, start)
-    if refetch_activities:
-        for d in daterange(*refetch_activities):
-            cache["activities"].pop(d.isoformat(), None)
+    for source, (first, last) in (refetch or {}).items():
+        for d in daterange(first, last):
+            cache[source].pop(d.isoformat(), None)
     work = plan(cache, api, start, end, refresh_from)
     for n, (name, fetch, store, cs, ce) in enumerate(work, 1):
         log(f"[{n}/{len(work)}] {name} {cs} → {ce}")
@@ -149,7 +149,7 @@ def sync(api, cache, start, end, log=print, save=lambda: None, refetch_activitie
         save()  # still keep the refreshed profile
 
 
-def refresh(cache_path, api, today, log=print, refetch_activities=None):
+def refresh(cache_path, api, today, log=print, refetch=None):
     """One full sync of the history window into the cache file, saved after every chunk (see sync).
 
     Raises on failure; the file then holds everything fetched before it, and the next run picks up the rest.
@@ -157,4 +157,4 @@ def refresh(cache_path, api, today, log=print, refetch_activities=None):
     with locked(cache_path):
         cache = load_cache(cache_path)
         sync(api, cache, history_start(today), today, log=log, save=lambda: save_cache(cache_path, cache),
-             refetch_activities=refetch_activities)
+             refetch=refetch)
