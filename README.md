@@ -2,7 +2,7 @@
 
 A self-hosted dashboard for Garmin Connect data. It shows running, strength training, sleep, HRV, resting heart rate, weight, body fat, lactate threshold and VO2 max as GitHub-style heatmaps or line charts, with daily, weekly, monthly or yearly points.
 
-![Heatmaps over six months: run types, lactate threshold efficiency, HRV, resting heart rate, sleep score and weight](docs/screenshots/heatmaps.png)
+![Heatmaps over six months: run types, lactate threshold efficiency, VO2 max, HRV, resting heart rate, sleep score and weight](docs/screenshots/heatmaps.png)
 
 <p>
   <img src="docs/screenshots/line-charts.png" width="49%" alt="Line charts over one year, one point per week">
