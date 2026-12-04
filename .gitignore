@@ -1,6 +1,8 @@
 __pycache__
 garmin_cache.json
 garmin_cache.json.*
+sync_status.json
+sync_status.json.*
 lactate_threshold.csv
 *.local.yaml
 demo/

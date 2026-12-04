@@ -1,19 +1,30 @@
-"""Sync once: fetch what's missing from Garmin into the cache file, then exit (non-zero on failure).
+"""Sync once: fetch what's missing from Garmin into the cache file, then exit (non-zero on failure). Or, with
+--loop, keep syncing on a schedule (see schedule.py).
 
     python3 -m sync [--cache garmin_cache.json] [--refetch-activities START [END]] [--refetch-weight START [END]]
+    python3 -m sync [--cache garmin_cache.json] --loop [--webhook-port PORT]
 
-Run it on a schedule (the k8s container runs it in a loop every REFRESH_SECONDS). --refetch-activities and
---refetch-weight fetch that source from START to END (inclusive; END defaults to START) again, replacing what's
-cached, e.g. after editing an activity or deleting a weigh-in in Garmin Connect.
+A one-off sync refreshes every source, whatever the schedule says. --refetch-activities and --refetch-weight fetch
+that source from START to END (inclusive; END defaults to START) again, replacing what's cached, e.g. after editing
+an activity or deleting a weigh-in in Garmin Connect. --loop runs until stopped, syncing each source as SYNC_INTERVAL,
+SYNC_START and their per-source overrides say (schedule.read_plan); with --webhook-port and SYNC_WEBHOOK_SECRET set,
+it also listens on PORT for the activities webhook, which wakes it at once (webhook.py). Dates, schedules and log
+times are local (times.py). Every sync, one-off or a tick, is noted in sync_status.json beside the cache (status.py).
 """
 
 import argparse
+import os
 import sys
+import time
 import traceback
 from datetime import date
 
-from .backfill import history_start, refresh
+from .backfill import history_start, refresh, sync_today
 from .client import Garmin, read_api_key
+from .schedule import describe, describe_plan, read_plan, run_forever
+from .status import record
+from .times import stamp
+from .webhook import Inbox, serve
 
 REFETCHABLE = ("activities", "weight")  # sources with a --refetch-SOURCE flag
 
@@ -31,8 +42,12 @@ def main():
     for source in REFETCHABLE:
         ap.add_argument(f"--refetch-{source}", nargs="+", metavar=("START", "END"), type=parse_date,
                         help=f"fetch the {source} from START to END (default START), YYYY-MM-DD, again")
+    ap.add_argument("--loop", action="store_true",
+                    help="keep running, syncing each source on its schedule (SYNC_INTERVAL, SYNC_START; sync/schedule.py)")
+    ap.add_argument("--webhook-port", type=int, metavar="PORT",
+                    help="with --loop and SYNC_WEBHOOK_SECRET: listen on PORT for the activities webhook")
     args = ap.parse_args()
-    today = date.today()
+    today = sync_today()
     refetch = {}
     for source in REFETCHABLE:
         dates = getattr(args, f"refetch_{source}")
@@ -47,14 +62,40 @@ def main():
         if last > today or first < history_start(today):
             ap.error(f"{flag}: dates must be from {history_start(today)} to {today}")
         refetch[source] = (first, last)
+    if args.loop and refetch:
+        ap.error("--loop takes no --refetch flags")
+    plan = None
+    if args.loop:
+        try:
+            plan = read_plan(os.environ)
+        except ValueError as e:
+            ap.error(str(e))
 
-    log = lambda m: print(m, flush=True)
+    def log(message):
+        print(f"{stamp()} {message}", flush=True)
+
     try:
-        refresh(args.cache, Garmin(read_api_key(), log=log), today, log=log, refetch=refetch)
+        api = Garmin(read_api_key(), log=log)  # the token is fetched on the first request
     except Exception:
-        log("sync failed:\n" + traceback.format_exc())
+        log("sync failed: no API key (GARMIN_PERSONAL_API_KEY, or the garmin-key secret via kubectl):\n"
+            + traceback.format_exc().rstrip())
         sys.exit(1)
-    log("sync ok")
+    if args.loop:
+        inbox, secret = None, os.environ.get("SYNC_WEBHOOK_SECRET")
+        if args.webhook_port and secret:
+            inbox = Inbox()
+            serve(inbox, secret, args.webhook_port, log=log)
+        hooks = f"activities webhook on port {args.webhook_port}" if inbox else "activities webhook off"
+        log(f"sync loop started: {describe_plan(plan)}; {hooks}")
+        run_forever(args.cache, api, plan, inbox=inbox, log=log)
+    try:
+        fetched = refresh(args.cache, api, today, log=log, refetch=refetch)
+    except Exception as e:
+        log("sync failed:\n" + traceback.format_exc().rstrip())
+        record(args.cache, api, time.time(), error=f"{type(e).__name__}: {e}")
+        sys.exit(1)
+    record(args.cache, api, time.time(), fetched=fetched)
+    log(f"sync ok: fetched {describe(fetched)}")
 
 
 if __name__ == "__main__":

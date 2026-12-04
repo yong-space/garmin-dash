@@ -5,10 +5,10 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
-from datetime import date
+from datetime import date, datetime, timezone
 
 from api.metrics import daily_metrics, parse_thresholds, recent_longest, run_type
-from api.server import make_server
+from api.server import make_server, stale_reason
 
 CACHE = {
     "profile": {"measurementSystem": "metric"},
@@ -193,6 +193,19 @@ class RunTypeTest(unittest.TestCase):
         self.assertEqual([(r["type"], r["race"]) for r in d["runs"]["2026-01-02"]], [("base", False), ("long", True)])
 
 
+class StaleTest(unittest.TestCase):
+    def test_stale_when_never_synced_failing_silent_for_an_hour_or_no_sync_for_a_day(self):
+        now = datetime(2026, 12, 4, 3, 0, tzinfo=timezone.utc)  # 11:00 at UTC+8, the tests' zone
+        ok = {"last_ok": "2026-12-04T08:00:00+08:00", "last_check": "2026-12-04T10:55:00+08:00", "failures_in_a_row": 0}
+        self.assertIsNone(stale_reason(ok, now))  # quiet since 08:00, but alive
+        self.assertEqual(stale_reason(None, now), "never")
+        self.assertEqual(stale_reason({"failures_in_a_row": 3}, now), "never")
+        self.assertEqual(stale_reason(dict(ok, failures_in_a_row=1), now), "failing")
+        self.assertIsNone(stale_reason(dict(ok, last_check="2026-12-04T10:00:00+08:00"), now))  # exactly an hour
+        self.assertEqual(stale_reason(dict(ok, last_check="2026-12-04T09:59:59+08:00"), now), "stopped")
+        self.assertEqual(stale_reason(dict(ok, last_ok="2026-12-03T08:59:59+08:00"), now), "old")
+
+
 class ServerTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -225,6 +238,16 @@ class ServerTest(unittest.TestCase):
         status, body = self.get("/api/health")
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
+
+    def test_health_includes_the_sync_status_and_staleness(self):
+        status, body = self.get("/api/health")
+        self.assertEqual((status, body["sync"], body["stale"]), (503, None, True))  # no cache, no sync yet
+        self.write_cache(CACHE)
+        sync = {"last_ok": datetime.now(timezone.utc).isoformat(), "failures_in_a_row": 0}
+        with open(os.path.join(self.tmp.name, "sync_status.json"), "w") as f:
+            json.dump(sync, f)
+        status, body = self.get("/api/health")
+        self.assertEqual((status, body["sync"], body["stale"], body["stale_reason"]), (200, sync, False, None))
 
     def test_days(self):
         self.write_cache(CACHE)

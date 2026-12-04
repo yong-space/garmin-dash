@@ -55,6 +55,7 @@ The parts don't import each other; the cache file is the only thing sync and the
 
   The thresholds are constants at the top of `api/metrics.py`.
 - **Light and dark themes:** the button at the right of the title switches between them, and the choice is saved in the browser. Until it is first used, the page follows the device's light/dark setting; after that the device setting is ignored. All colours, with the reasoning behind the chart colours, are in `web/css/theme.css`.
+- **Stale data:** a note under the toolbar when the Garmin sync is failing (with its latest error; the whole message in its tooltip), has gone silent for over an hour, or hasn't succeeded for over a day.
 - **Bookmarkable views:** the current horizon, chart type and granularity are kept in the URL, e.g. `?h=3m&v=line&g=d`.
 
 ## How it works
@@ -62,13 +63,25 @@ The parts don't import each other; the cache file is the only thing sync and the
 ```
 Garmin Connect ──► sync command ──► garmin_cache.json ──► read API ──► browser (web/)
  Personal API       (sync/)          raw responses        (api/)       GET /api/days
-                    every hour       per day              JSON
+                    when due         per day              JSON
+                      ▲
+ activities webhook ──┘ (the sync's own listener, POST /webhooks/activities)
 ```
 
-1. **Sync** (`sync/`): exchanges the Personal API key for a bearer token, then backfills five years of history for each data source (activities, sleep, HRV, daily summaries, weight and VO2 max). Only days missing from the cache are fetched, plus today and yesterday every time, because those may not have finished syncing. Each run does one sync and exits, non-zero on failure; something else runs it on a schedule (in the pod, a shell loop every hour).
+1. **Sync** (`sync/`): exchanges the Personal API key for a bearer token, then backfills five years of history for each data source (activities, sleep, HRV, daily summaries, weight and VO2 max). Only days missing from the cache are fetched, plus today and yesterday for the sources being refreshed, because those may not have finished syncing. "Today", the schedule and log times all use the machine's local time zone (`TZ`, else `/etc/localtime`; UTC in a container unless set, see [Sync schedule](#sync-schedule)). `python3 -m sync` refreshes everything once and exits, non-zero on failure; in the pod it runs as a long-lived loop instead (`--loop`, see below).
+   - **The loop** (`sync/schedule.py`): one process that syncs each source on its own schedule: every `SYNC_INTERVAL` minutes (default 60) from `SYNC_START` (default 00:00) until midnight, each overridable per source ([Sync schedule](#sync-schedule)). It checks twice a minute in memory and calls Garmin only when something is due, and at once when the activities webhook is called. The first check after starting syncs every source that isn't turned off. Besides the schedule:
+     - **Sleep, HRV, daily summaries (resting HR) and weight** stop for the day once today has a value: they sync on schedule until it shows up, then not again until their first time tomorrow, which also refetches yesterday's final values. Until then, a value that changes after it first appears (resting HR, mostly, or a second weigh-in) shows as first fetched.
+     - **Activities** are fetched at once when the activities webhook is posted to ([Activities webhook](#activities-webhook)). This happens even with activities' scheduled sync turned off.
+     - **VO2 max** is refreshed whenever an activities fetch brings new data (Garmin updates it after a run), even with its scheduled sync turned off.
+
+     A source that is fetched refetches today and yesterday, so each day's first fetch also picks up yesterday's final values (a resting HR that changed later in the day, an evening weigh-in). Days before today that are missing from the cache are fetched with any sync, for every source that isn't turned off, so deleting the cache or adding a source backfills at the next one. A source with a missed time (the loop was failing, or the pod restarted) syncs once at the next check, not once per missed time. A failed sync is logged, and nothing is tried for 5 minutes; then whatever is still due is retried.
+
+     Requests a day: one per scheduled sync of each source (a 60-minute interval from 00:00 is 24), except that sleep, HRV, daily summaries and weight stop once today's value is in (typically one each), plus about 2 per new activity on a webhook (activities and VO2 max), plus one per source that isn't turned off for each restart.
+   - **Token:** fetched on the first request, kept in memory and reused until 5 minutes before it expires (Garmin's tokens last 24 hours; the expiry is read from the token), then replaced. A token Garmin rejects (401) is replaced at once and the request retried; a second 401 fails. The token is never written to disk, so a restarted process gets a new one. If the key exchange itself is refused (400, 401 or 403), the error says the key may have expired or been revoked: Personal API keys expire after the 30 days to a year chosen when creating them, and Garmin emails about a week before. Create a new key and update the `garmin-key` secret ([Cluster prerequisites](#cluster-prerequisites); `kubectl delete secret garmin-key` first), then restart the pod.
+   - **Logs and status:** every log line starts with its local time. Each sync logs what it fetched (and `(webhook)` if a webhook asked for it), marking sources that came back with new data (`sync ok: fetched activities (new data), vo2max`), or `sync failed:` with the traceback, which includes Garmin's status code and reply; from the second failure in a row it also logs how many and since when. New tokens are logged with their expiry, and so is a token Garmin rejected early. The pod's logs go with it on every deploy, so each sync is also noted in `sync_status.json`, beside the cache on the data volume (format in `sync/status.py`): the last sync attempted and the last that succeeded, failures in a row and since when, the latest error (kept after it recovers), when each source was last fetched and last had new data, the token's issue, expiry and last rejection times, the last webhook acted on, and the loop's last sign of life (it notes a heartbeat every 10 minutes while idle). `/api/health` serves it.
    - **Chunks:** requests are split into chunks that fit each endpoint's maximum range (for example, 30 days for sleep; activities use 90 days). Chunks are fetched newest first across all sources, so recent days are always refreshed before any backfill.
    - **Saved as it goes:** the cache is saved after every chunk, and a chunk's days are only marked fetched once its request succeeds. A sync that fails partway keeps everything before the failure, and the next run carries on from there.
-   - **Pacing and retries** (`sync/client.py`): requests start at least 2 seconds apart. A rate limit (429), server error (5xx) or network failure is retried up to 5 times, waiting 10, 20, 40, 80 then 160 seconds (or the server's `Retry-After`, capped at 5 minutes). Other errors, such as 401, fail at once.
+   - **Pacing and retries** (`sync/client.py`): requests start at least 2 seconds apart. A rate limit (429), server error (5xx) or network failure is retried up to 5 times, waiting 10, 20, 40, 80 then 160 seconds (or the server's `Retry-After`, capped at 5 minutes). Other errors, such as 403, fail at once (a 401 gets a new token first, see above).
 2. **Cache**: Garmin's responses stored per day in one JSON file, written atomically (temp file + rename) under a lock, so two overlapping syncs wait for each other. A day present with `null` or `[]` was fetched and had no data. The format is documented in `sync/cache.py`, and it is the only thing sync and the API share.
    - **Only the fields the dashboard reads are kept.** `KEEP` in `sync/cache.py` lists them, as Garmin's own field names and nesting, and everything else is dropped before saving. That cuts the cache by about 95%, to under 0.2 MB per year of history. A test checks that the API's output is the same from a trimmed cache as from full responses, so `KEEP` can't silently fall behind `api/metrics.py`.
    - **Days older than the history window are deleted** at the start of each sync, so the cache stays the same size instead of growing every year.
@@ -82,14 +95,16 @@ Garmin Connect ──► sync command ──► garmin_cache.json ──► read
 |---|---|
 | What's fetched from Garmin, request pacing and retries | `sync/client.py` |
 | Chunk sizes, history length | `sync/backfill.py` |
-| How often it syncs | `REFRESH_SECONDS` in `k8s/garmin-dash.yaml` |
+| When it syncs | `SYNC_INTERVAL`, `SYNC_START` and their per-source overrides ([Sync schedule](#sync-schedule)); the failure pause: `sync/schedule.py` |
 | Which metrics the API returns, unit conversion, run-type rules | `api/metrics.py` (a newly read field also goes in `KEEP`, `sync/cache.py`) |
-| API routes and validation | `api/server.py` |
+| API routes and validation, when data counts as stale | `api/server.py` |
+| The webhook listener | `sync/webhook.py` |
 | Horizons, granularities and their point limits, colours, chart sizes | `web/js/config.js` |
 | Calendar buckets, which granularities a horizon offers, axis labels | `web/js/stats.js` |
 | Panel contents, headlines, tooltips | `web/js/panels.js` |
 | Heatmap / line chart drawing | `web/js/heatmap.js`, `web/js/linechart.js` |
 | Page structure, toolbar | `web/index.html`, `web/js/main.js` |
+| The stale-data note | `web/js/health.js` |
 | Tooltip, tap-to-select on touch screens | `web/js/tooltip.js`, `web/css/tooltip.css` |
 | Look and layout | `web/css/` — `base.css` (tokens, page), `toolbar.css`, `panels.css`, `heatmap.css`, `linechart.css`, `tooltip.css` |
 
@@ -101,7 +116,7 @@ Run distance always shows one decimal with thousands separators, dropping the de
 
 | Route | Response |
 |---|---|
-| `GET /api/health` | `200 {"ok": true, "cache_updated": "<UTC time>"}`, or `503` until the first cache exists |
+| `GET /api/health` | `200 {"ok": true, "cache_updated": "<UTC time>", "sync": {...}, "stale": false, "stale_reason": null}`, or `503` until the first cache exists (with the same sync fields). `sync` is the sync's status file (`null` before the first sync). `stale_reason` is `never` (no successful sync), `failing` (the last sync failed), `stopped` (no sign of life from the sync loop for an hour) or `old` (no successful sync for 26 hours) |
 | `GET /api/days?start=YYYY-MM-DD&end=YYYY-MM-DD` | Per-day metrics for the range (at most 1836 days: five years, plus the reach back to a Monday); `400` for a missing or bad range |
 
 With `--static DIR` it also serves the frontend from `DIR` at `/` (files only, no directory listings). Every response carries `Cache-Control: no-cache`, so browsers pick up new JS and CSS right after a deploy.
@@ -141,7 +156,7 @@ python3 -m api --static web            # API + frontend on http://127.0.0.1:8081
 
 `--static web` makes the API also serve the frontend, the same way it runs in production. The frontend uses ES modules, so open it over HTTP rather than as a file.
 
-Run `python3 -m sync` again whenever you want fresh data; the API picks up the new cache without a restart.
+Run `python3 -m sync` again whenever you want fresh data, or `python3 -m sync --loop` to keep it fresh the way the pod does (on the schedule in [Sync schedule](#sync-schedule), in your local time); the API picks up the new cache without a restart.
 
 To try it without a Garmin account, generate two years of made-up data (what the screenshots show) and serve that:
 
@@ -152,7 +167,7 @@ python3 -m api --cache demo/garmin_cache.json --lactate-threshold demo/lactate_t
 
 | Command | Flags (defaults) |
 |---|---|
-| `python3 -m sync` | `--cache garmin_cache.json`, `--refetch-activities START [END]`, `--refetch-weight START [END]` |
+| `python3 -m sync` | `--cache garmin_cache.json`, `--refetch-activities START [END]`, `--refetch-weight START [END]`, `--loop` (keep running, syncing each source on its schedule), `--webhook-port PORT` (with `--loop` and `SYNC_WEBHOOK_SECRET`: listen for the activities webhook) |
 | `python3 -m api` | `--cache garmin_cache.json`, `--lactate-threshold lactate_threshold.csv`, `--host 127.0.0.1`, `--port 8081`, `--static DIR` |
 
 To fetch some days' activities again, replacing what's cached (after editing an activity in Garmin Connect, say, or adding a field to `KEEP`), add `--refetch-activities 2025-06-01`, or a `START END` pair for a range of days, inclusive. `--refetch-weight` does the same for weigh-ins (after deleting or correcting one), and the two can be combined. Other sources and other days are left as they are.
@@ -165,7 +180,7 @@ The first sync downloads five years, about a hundred requests at 2 seconds apart
 python3 -m unittest discover -s tests -t .
 ```
 
-They cover the sync logic (with a fake Garmin client), saving progress and resuming after a failure, trimming responses to `KEEP` (including a check that the API's output doesn't change) and dropping days outside the window, retries and backoff (including the real client against a local server), the cache lock, the metric extraction, the run-type rules, parsing and carrying forward the lactate threshold CSV, carrying VO2 max forward, and the read API's routes and static file serving.
+They cover the sync logic (with a fake Garmin client), the loop's schedule (reading the settings, intervals and start times, sources turned off, stopping for the day once today has a value, catching up a missed time, webhooks, the pause after a failure, the heartbeat), local time, reusing and replacing the token (and the message for a refused key), reporting which sources changed, the sync status file, staleness, the webhook listener, saving progress and resuming after a failure, trimming responses to `KEEP` (including a check that the API's output doesn't change) and dropping days outside the window, retries and backoff (including the real client against a local server), the cache lock, the metric extraction, the run-type rules, parsing and carrying forward the lactate threshold CSV, carrying VO2 max forward, and the read API's routes and static file serving.
 
 ## Deployment
 
@@ -181,9 +196,9 @@ Plain Kubernetes manifests in `k8s/garmin-dash.yaml` (all in the `default` names
 
 `k8s/garmin-dash.yaml` contains:
 
-- **PersistentVolumeClaim `garmin-dash-data`** (256Mi): stores the cache (under 1 MB for the five years), so a restarted pod does not download the history again, and the hand-kept `lactate_threshold.csv`.
-- **Deployment `garmin-dash`**: one replica of `python:3.12-slim`, updated by rolling deploy with one extra pod (`maxSurge: 1`, `maxUnavailable: 0`): the new pod starts beside the old one, which stops only once the new one is ready, so a deploy has no downtime. Two pods at once are safe: the NFS volume mounts on any node, their syncs take turns on the cache lock (NFSv4 locks work across nodes), saves are atomic renames, and the API only reads. A `preStop` pause of 3 seconds keeps the old pod serving while the ingress stops routing to it, and the API exits on SIGTERM straight away. The code is mounted from the ConfigMaps (`/app/sync`, `/app/api`, and `web/` at `/srv/www`). The container runs two processes:
-  - **sync** in the background: a shell loop runs `python -m sync` every `REFRESH_SECONDS` (3600 by default). A failed run logs `sync failed` and keeps every chunk it completed; the next run fetches the rest. The API key comes from the `garmin-key` secret as `GARMIN_PERSONAL_API_KEY`.
+- **PersistentVolumeClaim `garmin-dash-data`** (256Mi): stores the cache (under 1 MB for the five years), so a restarted pod does not download the history again, the sync's `sync_status.json`, and the hand-kept `lactate_threshold.csv`.
+- **Deployment `garmin-dash`**: one replica of `python:3.12-slim`, replaced on deploy with the `Recreate` strategy, because a ReadWriteOnce volume attaches to one node at a time: a deploy is down for a few seconds. With a volume that mounts on several nodes at once (ReadWriteMany), a rolling update with no downtime works instead (see the comment in the manifest): two pods at once are safe, as their syncs take turns on the cache lock, saves are atomic renames, and the API only reads. A `preStop` pause of 3 seconds keeps the old pod serving while the ingress stops routing to it, and the API exits on SIGTERM straight away. The code is mounted from the ConfigMaps (`/app/sync`, `/app/api`, and `web/` at `/srv/www`). The container runs two processes:
+  - **sync** in the background: `python -m sync --loop --webhook-port 8090`, the loop described in [How it works](#how-it-works), with the webhook listener on port 8090 ([Activities webhook](#activities-webhook)). A failed sync logs `sync failed` and keeps every chunk it completed; the retry fetches the rest. A shell loop restarts the process a minute after it exits (if the token exchange fails, say). The API key comes from the `garmin-key` secret as `GARMIN_PERSONAL_API_KEY`, and the schedule and time zone from the optional ConfigMap `garmin-dash-config` ([Sync schedule](#sync-schedule)).
   - **api** in the foreground: `python -m api --static /srv/www --lactate-threshold /data/lactate_threshold.csv` on port 8080, serving `/api/*` and the frontend. The container lives and dies with this process.
 
   The readiness probe waits until `/api/health` returns 200, i.e. until a cache exists.
@@ -237,6 +252,8 @@ These are not defined in this repo and must already exist in the cluster:
   ```sh
   kubectl -n default create secret generic garmin-key --from-literal=GARMIN_KEY=<personal-api-key>
   ```
+- Optionally, the webhook secret `garmin-dash-webhook`, to fetch new activities when something posts to the activities webhook ([Activities webhook](#activities-webhook)).
+- Optionally, the ConfigMap `garmin-dash-config`, for the sync's schedule and time zone ([Sync schedule](#sync-schedule)).
 
 ### CI/CD
 
@@ -256,12 +273,65 @@ To deploy by hand without CI:
 ### Operating it
 
 ```sh
-kubectl logs deploy/garmin-dash -f                              # sync progress and failures
-kubectl exec deploy/garmin-dash -- python -m sync --cache /data/garmin_cache.json   # sync now (waits if a scheduled sync is running)
+kubectl logs deploy/garmin-dash -f                              # sync progress and failures (this pod only)
+kubectl exec deploy/garmin-dash -- python -c "import urllib.request as u; print(u.urlopen('http://127.0.0.1:8080/api/health').read().decode())"   # sync status, kept across deploys
+kubectl exec deploy/garmin-dash -- python -m sync --cache /data/garmin_cache.json   # refresh everything now (waits if a sync is running)
 kubectl exec deploy/garmin-dash -- rm /data/garmin_cache.json   # force a full refetch on the next sync
 kubectl cp lactate_threshold.csv "$(kubectl get pod -l app=garmin-dash -o name | head -1 | cut -d/ -f2)":/data/lactate_threshold.csv   # upload the threshold CSV (picked up without a restart)
 kubectl exec deploy/garmin-dash -- python -m sync --cache /data/garmin_cache.json --refetch-activities 2025-06-01   # refetch one day's activities (or START END)
 kubectl exec deploy/garmin-dash -- python -m sync --cache /data/garmin_cache.json --refetch-weight 2025-06-01 2025-06-30   # refetch weigh-ins for a range
 ```
 
-To change the sync interval, edit `REFRESH_SECONDS` in `k8s/garmin-dash.yaml` and push.
+### Sync schedule
+
+Each source syncs every `SYNC_INTERVAL` minutes, starting each day at `SYNC_START` and running until midnight: with `60` and `08:00`, at 08:00, 09:00 and so on to 23:00. `SYNC_INTERVAL_<SOURCE>` and `SYNC_START_<SOURCE>` override them for one source. An interval of `0` turns a source's scheduled sync off (`SYNC_INTERVAL=0` turns them all off), and `1440` syncs it once a day at its start time. Sleep, HRV, daily summaries and weight stop for the day once today has a value, so for them the interval is how often to try until it shows up.
+
+| Variable | Default | Values |
+|---|---|---|
+| `SYNC_INTERVAL` | `60` | minutes, 0 (off) to 1440 |
+| `SYNC_START` | `00:00` | `HH:MM`, local time |
+| `SYNC_INTERVAL_<SOURCE>`, `SYNC_START_<SOURCE>` | the two above | the same, for one of `ACTIVITIES`, `SLEEP`, `HRV`, `SUMMARIES` (daily summaries: resting HR), `WEIGHT`, `VO2MAX`, `PROFILE` (units) |
+| `TZ` | the container's (UTC) | a zone name such as `Europe/London`, for the start times and "today"; leave it out if something else already sets `TZ` in the pod |
+
+The pod reads them from the optional ConfigMap `garmin-dash-config`. Without the ConfigMap, every source syncs hourly in UTC. A bad value stops the sync with an error naming the variable (in the pod's log; the shell loop tries again every minute). For example, to try sleep, HRV and resting HR hourly from 07:00, weight from noon, the profile once a day, and activities only on webhooks:
+
+```yaml
+# k8s/sync.local.yaml (gitignored; deploy.sh applies it)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: garmin-dash-config
+  namespace: default
+data:
+  TZ: Europe/London
+  SYNC_START: "07:00"
+  SYNC_START_WEIGHT: "12:00"
+  SYNC_INTERVAL_ACTIVITIES: "0"   # the activities webhook fetches new activities
+  SYNC_INTERVAL_VO2MAX: "0"       # refreshed after each new activity anyway
+  SYNC_INTERVAL_PROFILE: "1440"
+```
+
+Deploy (or `kubectl apply -f k8s/sync.local.yaml` and `kubectl rollout restart deploy/garmin-dash`). The loop logs the schedule it's using when it starts (`sync loop started: activities off, sleep every 60 min from 08:00, ...`).
+
+With activities turned off, they're fetched only on webhooks (the startup sync skips them too) or with `--refetch-activities`. An activity whose webhook is lost, or a change made to an older activity in Garmin Connect (marking a run as a race, deleting one), then waits for the next activity's webhook if it's from today or yesterday, and otherwise for `--refetch-activities`. To catch those up daily instead, give activities `SYNC_INTERVAL_ACTIVITIES: "1440"` with a `SYNC_START_ACTIVITIES`.
+
+### Activities webhook
+
+Instead of polling for activities, the sync can fetch them when told to: post to its webhook whenever a new activity is likely to be in Garmin Connect, from another service's webhook, say. The request carries no data the sync uses, so the body can be anything, or empty:
+
+```http
+POST /webhooks/activities
+Authorization: Bearer <SYNC_WEBHOOK_SECRET>
+```
+
+It answers `202` (`{"queued": true, "requested": "<time>"}`) and wakes the sync loop, which fetches activities once, straight away. A missing or wrong token gets `401`, another path `404`, and a body over 64 KB `413`. Every request is a new trigger, so duplicates cost at most an extra fetch, and a caller can retry on errors (during a deploy, the pod is down for a few seconds). The fetch covers today and yesterday; an older activity uploaded late needs `--refetch-activities`.
+
+The sync process listens itself, on port 8090, apart from the dashboard: the Service exposes it in the cluster, and an ingress that routes to port 80 ([Exposing it](#exposing-it)) doesn't expose it outside. A caller in the same cluster posts to `http://garmin-dash.default.svc.cluster.local:8090/webhooks/activities`. To turn the webhook on, create the secret (any long random string) and restart:
+
+```sh
+kubectl -n default create secret generic garmin-dash-webhook --from-literal=SECRET="$(openssl rand -hex 32)"
+kubectl get secret garmin-dash-webhook -o jsonpath='{.data.SECRET}' | base64 -d   # the token, for the caller
+kubectl rollout restart deploy/garmin-dash
+```
+
+Without the secret, nothing listens on 8090 and activities are fetched only on their schedule (and when the pod starts), so keep `SYNC_INTERVAL_ACTIVITIES` above 0. The sync logs each webhook it receives and the sync it starts (`sync ok (webhook): ...`), and `/api/health` shows the last one it acted on (`sync.webhook`), so a caller that isn't getting through shows up there. A webhook that lands on the pod being stopped during a deploy fails; unless the caller retries, activities' next scheduled sync picks the activity up, if it's on.

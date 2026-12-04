@@ -10,6 +10,7 @@ import re
 from datetime import date, timedelta
 
 from .cache import DAILY_SOURCES, load_cache, locked, save_cache, slim
+from .times import sync_today  # noqa: F401 (re-exported: "today" for the sync)
 
 SLEEP_MAX_DAYS = 30  # dailySleepSummariesByDate rejects longer ranges
 HRV_MAX_DAYS = 366  # hrv/daily rejects longer ranges
@@ -115,18 +116,29 @@ def sources(api):
     ]
 
 
-def plan(cache, api, start, end, refresh_from):
-    """Every chunk to fetch, as (name, fetch, store, chunk start, chunk end), newest chunk end first."""
+def plan(cache, api, start, end, refresh_from, due=None, only=None):
+    """Every chunk to fetch, as (name, fetch, store, chunk start, chunk end), newest chunk end first.
+
+    Sources in `due` (all of them if None) also refetch the days from refresh_from; the others only fetch days
+    missing from the cache, up to yesterday: today waits until that source is due (see schedule.py). Sources not in
+    `only` (if given) aren't fetched at all.
+    """
     work = []
     for order, (name, fetch, max_days, store) in enumerate(sources(api)):
-        for s, e in missing_ranges(cache[name], start, end, refresh_from):
+        if only is not None and name not in only:
+            continue
+        if due is None or name in due:
+            ranges = missing_ranges(cache[name], start, end, refresh_from)
+        else:
+            ranges = missing_ranges(cache[name], start, end - timedelta(days=1), end)
+        for s, e in ranges:
             for cs, ce in chunks(s, e, max_days):
                 work.append((ce, order, (name, fetch, store, cs, ce)))
     work.sort(key=lambda w: (-w[0].toordinal(), w[1]))
     return [w[2] for w in work]
 
 
-def sync(api, cache, start, end, log=print, save=lambda: None, refetch=None):
+def sync(api, cache, start, end, log=print, save=lambda: None, refetch=None, due=None, only=None):
     """Fill `cache` (see cache.py) for [start, end] from `api` (a client.Garmin or anything shaped like it).
 
     Days before `start` are dropped first (see tidy). Each chunk is fetched before its days are marked, then save() is called (once at the end if nothing was
@@ -135,28 +147,46 @@ def sync(api, cache, start, end, log=print, save=lambda: None, refetch=None):
     refetch, {source: (first, last)} with inclusive dates, drops those days of each source first so they're fetched
     again, e.g. after editing an activity or weigh-in in Garmin Connect. If the sync fails before reaching them, they
     stay missing, so the next sync fetches them anyway.
+
+    due, if given, is the set of sources (and "profile") to refresh: those refetch the last REFRESH_DAYS days, the
+    others only fetch days before today missing from the cache (see schedule.py). None refreshes everything.
+    only, if given, is the set of sources to fetch at all (the profile is still fetched once if the cache has none).
+
+    Returns {source: changed} for each source fetched: changed is whether any day's data differs from what was
+    cached (a day fetched for the first time with no data doesn't count).
     """
     refresh_from = end - timedelta(days=REFRESH_DAYS - 1)
-    cache["profile"] = slim("profile", api.profile_settings())
+    if due is None or "profile" in due or "profile" not in cache:
+        cache["profile"] = slim("profile", api.profile_settings())
     tidy(cache, start)
     for source, (first, last) in (refetch or {}).items():
         for d in daterange(first, last):
             cache[source].pop(d.isoformat(), None)
-    work = plan(cache, api, start, end, refresh_from)
+    work = plan(cache, api, start, end, refresh_from, due, only)
+    fetched = {}
     for n, (name, fetch, store, cs, ce) in enumerate(work, 1):
         log(f"[{n}/{len(work)}] {name} {cs} → {ce}")
+        before = _days_data(cache[name], cs, ce)
         store(cache, cs, ce, fetch(cs, ce))
+        fetched[name] = fetched.get(name, False) or _days_data(cache[name], cs, ce) != before
         save()
     if not work:
-        save()  # still keep the refreshed profile
+        save()  # still keep the refreshed profile and the tidying
+    return fetched
+
+
+def _days_data(days, start, end):
+    """[start, end] of one source's cache, comparable, with no data ([], null or never fetched) all alike."""
+    return [days.get(d.isoformat()) or None for d in daterange(start, end)]
 
 
 def refresh(cache_path, api, today, log=print, refetch=None):
-    """One full sync of the history window into the cache file, saved after every chunk (see sync).
+    """One full sync of the history window into the cache file, saved after every chunk (see sync), returning what
+    sync() does.
 
     Raises on failure; the file then holds everything fetched before it, and the next run picks up the rest.
     """
     with locked(cache_path):
         cache = load_cache(cache_path)
-        sync(api, cache, history_start(today), today, log=log, save=lambda: save_cache(cache_path, cache),
-             refetch=refetch)
+        return sync(api, cache, history_start(today), today, log=log, save=lambda: save_cache(cache_path, cache),
+                    refetch=refetch)

@@ -11,6 +11,7 @@
 Each response keeps Garmin's own field names and nesting, but only the fields in KEEP; null fields are left out.
 A present date key means that day was fetched; [] / null means it had no data.
 Only the sync command writes it, atomically (temp file + rename), so readers never see a partial file.
+The sync also keeps sync_status.json beside it (see status.py), which the API serves at /api/health.
 Writers hold locked(path) so two syncs (the scheduled one and a manual run, or the old and new pod during a rolling
 deploy) never interleave. On a shared NFS volume the lock holds across nodes too (NFSv4 locks, local_lock=none).
 """

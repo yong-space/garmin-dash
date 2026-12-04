@@ -16,6 +16,12 @@ export async function fetchDays(start, end) {
   return res.json();
 }
 
+/** /api/health: {ok, cache_updated, sync (the sync's status file, or null), stale}; 503 still has sync and stale. */
+export async function fetchHealth() {
+  const res = await fetch(`${API_BASE}/health`);
+  return res.json();
+}
+
 const responses = []; // {start, end, promise} for every fetch so far (failed ones are dropped, so they can be retried)
 
 /**

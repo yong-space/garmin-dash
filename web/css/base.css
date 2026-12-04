@@ -14,6 +14,8 @@ h1 { font-weight: 800; font-size: 34px; margin: 0; letter-spacing: -0.01em; }
 
 .status { color: var(--label); font-size: 14px; }
 .status.error { color: var(--error); }
+/* stale data (js/health.js): between the toolbar and the charts */
+.sync-note { margin: -8px 0 20px; overflow-wrap: anywhere; }
 
 @media (max-width: 700px) {
   h1 { font-size: 26px; }

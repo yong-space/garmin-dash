@@ -6,6 +6,7 @@ import { getDays } from "./api.js";
 import { CHART_MODES, DEFAULT_HORIZON, GRANULARITIES, HORIZONS, LINE_ONLY_FALLBACK } from "./config.js";
 import { iso, shortDate, today as getToday } from "./dates.js";
 import { esc } from "./format.js";
+import { showSyncNote } from "./health.js";
 import { updatePanHint } from "./heatmap.js";
 import { snapColumns } from "./linechart.js";
 import { renderPanels } from "./panels.js";
@@ -179,6 +180,7 @@ addEventListener("resize", () => {
 initTheme(document.getElementById("theme"));
 initTooltip(document.getElementById("tip"));
 initSeries(render);
+showSyncNote(document.getElementById("sync-note"));
 saveState(); // write back a corrected URL (an unknown or unavailable horizon or granularity)
 showMode();
 render();

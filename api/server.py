@@ -1,6 +1,7 @@
 """Read-only HTTP API over the cache file.
 
-    GET /api/health                              200 once a cache exists, else 503
+    GET /api/health                              200 once a cache exists, else 503; either way with the sync's
+                                                 status file (sync/status.py) and whether the data is stale and why
     GET /api/days?start=YYYY-MM-DD&end=YYYY-MM-DD   per-day metrics (see metrics.daily_metrics), with the
                                                  lactate threshold CSV's values if that file exists
 
@@ -10,7 +11,7 @@ With --static DIR it also serves that directory (the frontend, web/) at /, so on
 import json
 import os
 import threading
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -18,6 +19,40 @@ from urllib.parse import parse_qs, urlsplit
 from .metrics import daily_metrics, parse_thresholds
 
 MAX_DAYS = 5 * 366 + 6  # longest range one request may ask for: five years, plus the reach back to a Monday
+# The data is stale when the sync is failing, or has stopped (no sign of life: it notes one at least every 10
+# minutes), or hasn't succeeded for over a day (a schedule should sync something at least once a day).
+SILENT_AFTER = timedelta(hours=1)
+NO_SYNC_AFTER = timedelta(hours=26)
+
+
+def read_sync_status(cache_path):
+    """The sync's status file, sync_status.json beside the cache (written by sync/status.py), or None."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(cache_path)), "sync_status.json")) as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def stale_reason(status, now):
+    """Why the data is stale at `now` (an aware datetime), or None if it isn't: "never" (no successful sync on
+    record), "failing" (the last sync failed), "stopped" (the sync loop has shown no sign of life for SILENT_AFTER)
+    or "old" (no successful sync for NO_SYNC_AFTER)."""
+    try:
+        last_ok = datetime.fromisoformat(status["last_ok"])
+    except (TypeError, KeyError, ValueError):
+        return "never"
+    if status.get("failures_in_a_row"):
+        return "failing"
+    try:
+        last_check = datetime.fromisoformat(status.get("last_check") or status["last_ok"])
+    except ValueError:
+        last_check = last_ok
+    if now - last_check > SILENT_AFTER:
+        return "stopped"
+    if now - last_ok > NO_SYNC_AFTER:
+        return "old"
+    return None
 
 
 class CacheFile:
@@ -114,11 +149,14 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         url = urlsplit(self.path)
         if url.path == "/api/health":
+            status = read_sync_status(self.cache_file.path)
+            reason = stale_reason(status, datetime.now(timezone.utc))
+            sync = {"sync": status, "stale": reason is not None, "stale_reason": reason}
             cache, mtime = self.cache_file.get()
             if cache is None:
-                return self._json(503, {"ok": False, "error": "no cache yet"})
+                return self._json(503, {"ok": False, "error": "no cache yet", **sync})
             updated = datetime.fromtimestamp(mtime, timezone.utc).isoformat(timespec="seconds")
-            return self._json(200, {"ok": True, "cache_updated": updated})
+            return self._json(200, {"ok": True, "cache_updated": updated, **sync})
         if url.path == "/api/days":
             try:
                 start, end = parse_range(url.query)

@@ -9,6 +9,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .times import stamp
+
 BASE_URL = "https://personal.connectapi.garmin.com"
 TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token"
 
@@ -16,6 +18,9 @@ REQUEST_DELAY = 2.0  # seconds between the starts of two requests, so a long bac
 MAX_ATTEMPTS = 6  # per request: the first try plus up to 5 retries
 BACKOFF_BASE = 10.0  # seconds before the first retry; doubles each time (10, 20, 40, 80, 160)
 BACKOFF_MAX = 300.0  # cap on one wait, including a server's Retry-After
+TOKEN_LIFETIME = 24 * 3600.0  # seconds; Garmin's stated lifetime, used if the token's own expiry can't be read
+TOKEN_MARGIN = 300.0  # get a new token this long before the current one expires, so none expires mid-sync
+KEY_REJECTED = (400, 401, 403)  # token exchange answers that mean the key itself was refused
 
 
 class GarminError(Exception):
@@ -90,18 +95,50 @@ def read_api_key():
     return base64.b64decode(raw).decode().strip()
 
 
-class Garmin:
-    """Every request is paced (REQUEST_DELAY apart) and retried with backoff when the failure is transient."""
+def token_expiry(token, now):
+    """When `token` expires (epoch seconds): its JWT exp claim, else TOKEN_LIFETIME from `now`. Nothing is verified;
+    the expiry only says when to get a new token, and Garmin rejects a bad one anyway (see Garmin.get)."""
+    try:
+        payload = token.split(".")[1]
+        return float(json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["exp"])
+    except (IndexError, ValueError, KeyError, TypeError):
+        return now + TOKEN_LIFETIME
 
-    def __init__(self, api_key, log=print, sleep=time.sleep):
-        self._log, self._pause = log, sleep  # not self.sleep: that's the sleep-data method below
+
+class Garmin:
+    """Every request is paced (REQUEST_DELAY apart) and retried with backoff when the failure is transient.
+
+    The bearer token from the key exchange is fetched on the first request, kept in memory (never written anywhere)
+    and reused until shortly before it expires (24 hours); a new one is fetched then, or straight away if Garmin
+    rejects the current one (401). token_issued, token_expires (epoch seconds) and token_rejected (the last 401, or
+    None) describe it, for the sync status (see status.py).
+    """
+
+    def __init__(self, api_key, log=print, sleep=time.sleep, clock=time.time):
+        self._log, self._pause, self._clock = log, sleep, clock  # not self.sleep: that's the sleep-data method below
+        self._api_key = api_key
         self._throttle = Throttle(REQUEST_DELAY, sleep)
+        self.token = None
+        self.token_issued = self.token_expires = self.token_rejected = None
+
+    def _new_token(self):
         req = urllib.request.Request(
             BASE_URL + TOKEN_PATH,
             method="POST",
-            headers={"Accept": "*/*", "Authorization": f"ApiKey {api_key}"},
+            headers={"Accept": "*/*", "Authorization": f"ApiKey {self._api_key}"},
         )
-        self.token = self._request(req, "token exchange", timeout=30).decode().strip()
+        try:
+            body = self._request(req, "token exchange", timeout=30)
+        except GarminError as e:
+            if e.status in KEY_REJECTED:
+                raise GarminError(
+                    f"{e} -- Garmin refused the Personal API key: it may have expired or been revoked. Create a new "
+                    "key in Garmin Connect and update the garmin-key secret (see the README).", e.status) from e
+            raise
+        self.token = body.decode().strip()
+        self.token_issued = self._clock()
+        self.token_expires = token_expiry(self.token, self.token_issued)
+        self._log(f"new token, valid until {stamp(self.token_expires)}")
 
     def _request(self, req, what, timeout):
         def attempt():
@@ -111,10 +148,25 @@ class Garmin:
 
     def get(self, path, params=None):
         url = BASE_URL + path + ("?" + urllib.parse.urlencode(params) if params else "")
-        req = urllib.request.Request(
-            url, headers={"Accept": "application/json", "Authorization": f"Bearer {self.token}"}
-        )
-        body = self._request(req, f"GET {path}", timeout=60)
+        if self.token is None or self._clock() >= self.token_expires - TOKEN_MARGIN:
+            self._new_token()
+
+        def fetch():
+            req = urllib.request.Request(
+                url, headers={"Accept": "application/json", "Authorization": f"Bearer {self.token}"}
+            )
+            return self._request(req, f"GET {path}", timeout=60)
+
+        try:
+            body = fetch()
+        except GarminError as e:
+            if e.status != 401:
+                raise
+            self._log(f"GET {path}: token rejected (401) although valid until {stamp(self.token_expires)}; "
+                      "getting a new one")
+            self.token_rejected = self._clock()
+            self._new_token()
+            body = fetch()  # a second 401 means the key itself is bad: raise it
         return json.loads(body) if body else None
 
     def profile_settings(self):
