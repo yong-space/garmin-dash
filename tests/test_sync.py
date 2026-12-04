@@ -47,6 +47,9 @@ class FakeGarmin:
     def weight(self, start, end):
         return self._daily("weight", start, end, {"weight": 72000, "bodyFat": 18.0})
 
+    def vo2max(self, start, end):
+        return self._daily("vo2max", start, end, {"vo2MaxPreciseValue": 53.6})
+
 
 def _days(start, end):
     d = start
@@ -92,7 +95,7 @@ class BackfillTest(unittest.TestCase):
         sync(api, cache, date(2025, 1, 1), date(2026, 3, 1), log=lambda m: None)
         ends = [c[2] for c in api.calls]
         self.assertEqual(ends, sorted(ends, reverse=True))
-        self.assertEqual({c[0] for c in api.calls[:5]}, {"activities", "sleep", "hrv", "summaries", "weight"})
+        self.assertEqual({c[0] for c in api.calls[:6]}, {"activities", "sleep", "hrv", "summaries", "weight", "vo2max"})
 
     def test_refetch_activities_drops_and_refetches_just_that_range(self):
         api, cache = FakeGarmin(), load_cache("/nonexistent/cache.json")
@@ -275,7 +278,7 @@ class SlimTest(unittest.TestCase):
         full = json.loads(json.dumps(CACHE))
         full["profile"] = raw({"measurementSystem": "statute_us", "displayName": "me"})
         full["activities"] = {"2026-01-02": acts[:2], "2026-01-03": acts[2:3], "2026-01-04": acts[3:]}
-        for source in ("sleep", "hrv", "summaries", "weight"):
+        for source in ("sleep", "hrv", "summaries", "weight", "vo2max"):
             full[source] = {day: raw(v) if v else v for day, v in full[source].items()}
         slimmed = json.loads(json.dumps(full))
         slimmed["profile"] = slim("profile", slimmed["profile"])
@@ -408,6 +411,14 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(api.sleep(date(2026, 1, 1), date(2026, 1, 1)), [{"calendarDate": "2026-01-01"}])
         self.assertEqual(len(self.seen), 3)
         self.assertIn(10, waits)  # max(first backoff, Retry-After 7)
+
+    def test_vo2max_asks_for_running_only_and_returns_the_running_entries(self):
+        generic = {"calendarDate": "2026-01-03", "vo2MaxPreciseValue": 54.2, "vo2MaxValue": 54.0,
+                   "sport": "RUNNING", "subSport": "TRACK"}
+        self.serve([(200, "tok"), (200, [{"generic": generic, "cycling": None}, {"generic": None, "cycling": None}])])
+        api = Garmin("key", log=lambda m: None, sleep=lambda s: None)
+        self.assertEqual(api.vo2max(date(2026, 1, 1), date(2026, 1, 31)), [generic])
+        self.assertEqual(self.seen[1], ("GET", "/metrics-service/metrics/maxmet/daily/2026-01-01/2026-01-31?sport=RUNNING"))
 
     def test_client_error_fails_at_once(self):
         self.serve([(200, "tok"), (401, {"error": "bad token"})])

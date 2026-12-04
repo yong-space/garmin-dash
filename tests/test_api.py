@@ -27,6 +27,8 @@ CACHE = {
         "2025-12-30": {"weight": 72000.0, "bodyFat": 18.0},
         "2026-01-03": {"weight": 71500.0, "bodyFat": None},
     },
+    "vo2max": {"2025-12-28": {"vo2MaxPreciseValue": 53.6}, "2026-01-02": None,
+               "2026-01-03": {"vo2MaxPreciseValue": 54.1}},
 }
 
 
@@ -52,6 +54,18 @@ class MetricsTest(unittest.TestCase):
         m = daily_metrics(CACHE, date(2026, 1, 1), date(2026, 1, 4))["metrics"]
         self.assertEqual(m["weighed_on"], {"2026-01-01": "2025-12-30", "2026-01-02": "2025-12-30",
                                            "2026-01-03": "2026-01-03", "2026-01-04": "2026-01-03"})
+
+    def test_vo2max_carries_forward_from_the_latest_update_before_the_range_too(self):
+        m = daily_metrics(CACHE, date(2026, 1, 1), date(2026, 1, 4))["metrics"]
+        self.assertEqual(m["vo2max"], {"2026-01-01": 53.6, "2026-01-02": 53.6, "2026-01-03": 54.1, "2026-01-04": 54.1})
+        self.assertEqual(m["vo2max_since"], {"2026-01-01": "2025-12-28", "2026-01-02": "2025-12-28",
+                                             "2026-01-03": "2026-01-03", "2026-01-04": "2026-01-03"})
+
+    def test_no_vo2max_before_the_first_update(self):
+        m = daily_metrics(CACHE, date(2025, 12, 26), date(2025, 12, 28))["metrics"]
+        self.assertEqual(m["vo2max"], {"2025-12-28": 53.6})
+        m = daily_metrics(dict(CACHE, vo2max={}), date(2026, 1, 1), date(2026, 1, 4))["metrics"]
+        self.assertEqual((m["vo2max"], m["vo2max_since"]), ({}, {}))
 
     def test_imperial_units(self):
         cache = dict(CACHE, profile={"measurementSystem": "statute_us"})

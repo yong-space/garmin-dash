@@ -149,6 +149,16 @@ class Garmin:
         ) or {}
         return data.get("data") or []
 
+    def vo2max(self, start, end):
+        """One {calendarDate, vo2MaxPreciseValue, vo2MaxValue, ...} per day the running VO2 max estimate was updated.
+
+        Days without an update are left out. sport=RUNNING keeps only updates from runs (Garmin puts them under
+        "generic", which also holds walking ones without the filter; cycling has its own estimate, not fetched).
+        """
+        data = self.get(f"/metrics-service/metrics/maxmet/daily/{start.isoformat()}/{end.isoformat()}",
+                        {"sport": "RUNNING"}) or []
+        return [entry["generic"] for entry in data if entry.get("generic")]
+
     def weight(self, start, end):
         """One {calendarDate, weight (grams), bodyFat (%)} per day, from that day's latest reading."""
         data = self.get(

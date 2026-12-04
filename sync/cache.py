@@ -5,7 +5,8 @@
      "sleep": {date: summary | null},
      "hrv": {date: summary | null},
      "summaries": {date: daily summary | null},
-     "weight": {date: {"weight": grams, "bodyFat": %} | null}}
+     "weight": {date: {"weight": grams, "bodyFat": %} | null},
+     "vo2max": {date: {"vo2MaxPreciseValue"} | null}}  (running VO2 max; null on days it wasn't updated)
 
 Each response keeps Garmin's own field names and nesting, but only the fields in KEEP; null fields are left out.
 A present date key means that day was fetched; [] / null means it had no data.
@@ -20,7 +21,7 @@ import json
 import os
 import tempfile
 
-DAILY_SOURCES = ("activities", "sleep", "hrv", "summaries", "weight")
+DAILY_SOURCES = ("activities", "sleep", "hrv", "summaries", "weight", "vo2max")
 
 # The fields kept from each response: every field api/metrics.py reads, plus activityId, which the sync uses to
 # replace a refetched activity. Paths are dotted; "[]" applies the rest of the path to each item of a list.
@@ -34,6 +35,7 @@ KEEP = {
     "hrv": ["lastNightAvg"],
     "summaries": ["heartRate.restingValue"],
     "weight": ["weight", "bodyFat"],
+    "vo2max": ["vo2MaxPreciseValue"],
 }
 
 

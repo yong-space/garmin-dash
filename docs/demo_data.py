@@ -16,6 +16,7 @@ from datetime import date, timedelta
 
 DAYS = 730
 rng = random.Random(7)
+vo2_rng = random.Random(11)  # its own, so adding VO2 max didn't change the rest of the data
 
 
 def zones(secs, mix):
@@ -39,7 +40,7 @@ def build(today):
         (420, ("Hill Country 10K", 10.0, 255)), (530, ("Bayside Half Marathon", 21.1, 270)),
         (640, ("City Marathon", 42.2, 292)))}
     cache = {"profile": {"measurementSystem": "metric"},
-             **{k: {} for k in ("activities", "sleep", "hrv", "summaries", "weight")}}
+             **{k: {} for k in ("activities", "sleep", "hrv", "summaries", "weight", "vo2max")}}
     fitness, weight, ids, plan = 0.0, 74.5, iter(range(1, 10 ** 6)), {}
     for n in range(DAYS):
         d = start + timedelta(days=n)
@@ -80,6 +81,10 @@ def build(today):
         cache["weight"][day] = ({"weight": round(weight * 1000 + rng.gauss(0, 300)),
                                  "bodyFat": round(12 + (weight - 68) * 0.8 + rng.gauss(0, 0.4), 1)}
                                 if rng.random() < 0.55 else None)
+        # Garmin updates the running VO2 max estimate after some runs, not every day
+        ran = any(a["activityType"]["typeKey"] == "running" for a in acts)
+        cache["vo2max"][day] = ({"vo2MaxPreciseValue": round(49 + 5 * fitness + vo2_rng.gauss(0, 0.3), 1)}
+                                if ran and vo2_rng.random() < 0.4 else None)
 
     lt = ["date,heart_rate,pace"]
     for k, n in enumerate(range(20, DAYS, 56)):

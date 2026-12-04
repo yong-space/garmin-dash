@@ -105,6 +105,8 @@ def daily_metrics(cache, start, end, thresholds=()):
     day with a weight to the day that weight was measured, so a carried-forward value can be told apart.
     lt_pace (seconds per display distance unit), lt_hr and lt_since (the day that value was set) give each day the
     lactate threshold in effect, from `thresholds` as returned by parse_thresholds; days before its first row have none.
+    vo2max gives each day the running VO2 max estimate in effect (vo2MaxPreciseValue, one decimal), carried forward
+    from the latest update like weight, and vo2max_since the day of that update; days before the first have none.
     races maps a day to its races, each {name, distance (display units), duration (seconds)}.
     runs maps a day to its runs in start order (the cache keeps activities in that order), each {type (see run_type), distance (display units), race (bool)};
     a run's type looks back LONG_RUN_LOOKBACK_DAYS before its day, before `start` too, so it doesn't depend on the range.
@@ -112,12 +114,12 @@ def daily_metrics(cache, start, end, thresholds=()):
     u = units(cache)
     dist_div, weight_div = DIST_DIV[u["distance"]], WEIGHT_DIV[u["weight"]]
     activities = cache.get("activities", {})
-    sleeps, hrvs, summaries, weights = (cache.get(k, {}) for k in ("sleep", "hrv", "summaries", "weight"))
+    sleeps, hrvs, summaries, weights, vo2s = (cache.get(k, {}) for k in ("sleep", "hrv", "summaries", "weight", "vo2max"))
 
     run_dist = defaultdict(float)
     strength_mins, strength_count = defaultdict(float), defaultdict(int)
     races, runs = defaultdict(list), defaultdict(list)
-    sleep_score, sleep_secs, hrv, rhr, weight, body_fat = {}, {}, {}, {}, {}, {}
+    sleep_score, sleep_secs, hrv, rhr, weight, body_fat, vo2max = {}, {}, {}, {}, {}, {}, {}
     for d in daterange(start, end):
         day = d.isoformat()
         for a in activities.get(day) or []:
@@ -156,8 +158,13 @@ def daily_metrics(cache, start, end, thresholds=()):
         if w.get("bodyFat"):
             body_fat[day] = w["bodyFat"]
 
+        v = (vo2s.get(day) or {}).get("vo2MaxPreciseValue")
+        if v:
+            vo2max[day] = v
+
     weight, weighed_on = forward_fill(weight, weights, "weight", start, end, 1 / weight_div)
     body_fat, _ = forward_fill(body_fat, weights, "bodyFat", start, end)
+    vo2max, vo2max_since = forward_fill(vo2max, vo2s, "vo2MaxPreciseValue", start, end)
     lt_pace, lt_hr, lt_since = {}, {}, {}
     current, upcoming = None, list(thresholds)  # sorted by date
     for d in daterange(start, end):
@@ -177,6 +184,7 @@ def daily_metrics(cache, start, end, thresholds=()):
             "sleep_secs": sleep_secs, "sleep_score": sleep_score, "hrv": hrv, "rhr": rhr,
             "weight": weight, "weighed_on": weighed_on, "body_fat": body_fat,
             "lt_pace": lt_pace, "lt_hr": lt_hr, "lt_since": lt_since,
+            "vo2max": vo2max, "vo2max_since": vo2max_since,
         },
         "races": races,
         "runs": runs,

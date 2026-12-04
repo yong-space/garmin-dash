@@ -1,6 +1,6 @@
 # Fitness Dash
 
-A self-hosted dashboard for Garmin Connect data. It shows running, strength training, sleep, HRV, resting heart rate, weight, body fat and lactate threshold as GitHub-style heatmaps or line charts, with daily, weekly, monthly or yearly points.
+A self-hosted dashboard for Garmin Connect data. It shows running, strength training, sleep, HRV, resting heart rate, weight, body fat, lactate threshold and VO2 max as GitHub-style heatmaps or line charts, with daily, weekly, monthly or yearly points.
 
 ![Heatmaps over six months: run types, lactate threshold efficiency, HRV, resting heart rate, sleep score and weight](docs/screenshots/heatmaps.png)
 
@@ -24,6 +24,7 @@ The parts don't import each other; the cache file is the only thing sync and the
 |---|---|---|
 | **Running** | Each day coloured by run type (base, tempo, intervals, long; the longest run's if several), split diagonally with strength on days with both; races are stars | Run distance and strength hours on a second axis, with stars on buckets holding a race. At daily granularity these are stacked columns instead of lines: each run coloured by type (base teal, tempo amber, intervals crimson, long blue; races orchid with a matching star), strength in light pink on top at 1 hour = 10 km, with gridlines every 5 km |
 | **Lactate threshold** | Efficiency at threshold in effect each day: metres per heartbeat, threshold speed ÷ threshold heart rate (higher = more distance per beat). The tooltip also gives the pace, heart rate and the date they were set ("as of Feb 20"); the headline is the current pace | Pace (flipped, so faster is higher) and heart rate, one point per entry joined point to point; hovering any point shows the value in effect then |
+| **VO2 max** | Garmin's running VO2 max estimate in effect each day (the precise value, one decimal), carried forward from the last update; the tooltip says when that was ("as of Dec 2"). The headline is the current value, with the change over the range | The estimate, one point per update joined point to point, like lactate threshold; hovering any point shows the value in effect then |
 | **HRV** | Overnight HRV average | Nightly value / weekly, monthly or yearly average |
 | **Resting HR** | Resting heart rate (darker = lower) | Daily value / weekly, monthly or yearly average |
 | **Sleep** | Sleep score (<60, 60s, 70s, 80s, 90+); the tooltips give hours asleep too | Average hours asleep and average sleep score |
@@ -41,6 +42,7 @@ The parts don't import each other; the cache file is the only thing sync and the
   ```
 
   Pace is min:sec per km (shown per mile in imperial units). Each row holds from its date until the next. Lines starting with `#` are ignored, and a row that doesn't parse is skipped and logged by the API. The API re-reads the file when it changes, so no restart is needed. With no file, or no rows up to the end of the range shown, the panel is left out.
+- **VO2 max:** from Garmin's `maxmet/daily` endpoint, with `sport=RUNNING`, so only updates from runs count (walks and cycling have their own). Garmin updates it only after some runs, so most days carry the last update forward. The panel is left out when there is no estimate up to the end of the range shown.
 - **Run headline:** the average run distance per week over the whole range, or per month or year at those granularities in line view.
 - **Units:** metric or imperial, following the measurement system in your Garmin profile.
 - **Colour scales:** the run heatmap is coloured by run type; the other heatmaps' bands are quantiles of the selected range, so colours are relative to your own data, except sleep score, which uses fixed bands.
@@ -63,7 +65,7 @@ Garmin Connect ──► sync command ──► garmin_cache.json ──► read
                     every hour       per day              JSON
 ```
 
-1. **Sync** (`sync/`): exchanges the Personal API key for a bearer token, then backfills five years of history for each data source (activities, sleep, HRV, daily summaries and weight). Only days missing from the cache are fetched, plus today and yesterday every time, because those may not have finished syncing. Each run does one sync and exits, non-zero on failure; something else runs it on a schedule (in the pod, a shell loop every hour).
+1. **Sync** (`sync/`): exchanges the Personal API key for a bearer token, then backfills five years of history for each data source (activities, sleep, HRV, daily summaries, weight and VO2 max). Only days missing from the cache are fetched, plus today and yesterday every time, because those may not have finished syncing. Each run does one sync and exits, non-zero on failure; something else runs it on a schedule (in the pod, a shell loop every hour).
    - **Chunks:** requests are split into chunks that fit each endpoint's maximum range (for example, 30 days for sleep; activities use 90 days). Chunks are fetched newest first across all sources, so recent days are always refreshed before any backfill.
    - **Saved as it goes:** the cache is saved after every chunk, and a chunk's days are only marked fetched once its request succeeds. A sync that fails partway keeps everything before the failure, and the next run carries on from there.
    - **Pacing and retries** (`sync/client.py`): requests start at least 2 seconds apart. A rate limit (429), server error (5xx) or network failure is retried up to 5 times, waiting 10, 20, 40, 80 then 160 seconds (or the server's `Retry-After`, capped at 5 minutes). Other errors, such as 401, fail at once.
@@ -115,14 +117,15 @@ With `--static DIR` it also serves the frontend from `DIR` at `/` (files only, n
     "strength_mins": {"2026-05-26": 45.0}, "strength_count": {"2026-05-26": 1},
     "sleep_secs": {...}, "sleep_score": {...}, "hrv": {...}, "rhr": {...},
     "weight": {...}, "weighed_on": {"2026-05-31": "2026-05-29"}, "body_fat": {...},
-    "lt_pace": {"2026-05-31": 285}, "lt_hr": {"2026-05-31": 168}, "lt_since": {"2026-05-31": "2026-05-01"}
+    "lt_pace": {"2026-05-31": 285}, "lt_hr": {"2026-05-31": 168}, "lt_since": {"2026-05-31": "2026-05-01"},
+    "vo2max": {"2026-05-31": 53.6}, "vo2max_since": {"2026-05-31": "2026-05-28"}
   },
   "races": {"2026-04-12": [{"name": "City 10K", "distance": 10.0, "duration": 2700.0}]},
   "runs": {"2026-05-30": [{"type": "long", "distance": 18.0, "race": false}]}
 }
 ```
 
-Each metric maps a day to a value in display units; days without data are left out, except `weight` and `body_fat`, which carry the latest reading forward; `weighed_on` gives the day each `weight` value was measured, so a carried-forward one differs from its own day. `lt_pace` (seconds per km or mile) and `lt_hr` are the lactate threshold in effect each day, and `lt_since` the date of its row in the CSV; they're empty without the CSV. `runs` lists each day's runs in start order with their type (`base`, `tempo`, `intervals` or `long`).
+Each metric maps a day to a value in display units; days without data are left out, except `weight` and `body_fat`, which carry the latest reading forward; `weighed_on` gives the day each `weight` value was measured, so a carried-forward one differs from its own day. `lt_pace` (seconds per km or mile) and `lt_hr` are the lactate threshold in effect each day, and `lt_since` the date of its row in the CSV; they're empty without the CSV. `vo2max` is the running VO2 max estimate in effect each day, carried forward like `weight`, and `vo2max_since` the day Garmin last updated it. `runs` lists each day's runs in start order with their type (`base`, `tempo`, `intervals` or `long`).
 
 ## Running locally
 
@@ -162,7 +165,7 @@ The first sync downloads five years, about a hundred requests at 2 seconds apart
 python3 -m unittest discover -s tests -t .
 ```
 
-They cover the sync logic (with a fake Garmin client), saving progress and resuming after a failure, trimming responses to `KEEP` (including a check that the API's output doesn't change) and dropping days outside the window, retries and backoff (including the real client against a local server), the cache lock, the metric extraction, the run-type rules, parsing and carrying forward the lactate threshold CSV, and the read API's routes and static file serving.
+They cover the sync logic (with a fake Garmin client), saving progress and resuming after a failure, trimming responses to `KEEP` (including a check that the API's output doesn't change) and dropping days outside the window, retries and backoff (including the real client against a local server), the cache lock, the metric extraction, the run-type rules, parsing and carrying forward the lactate threshold CSV, carrying VO2 max forward, and the read API's routes and static file serving.
 
 ## Deployment
 

@@ -14,6 +14,7 @@ from .cache import DAILY_SOURCES, load_cache, locked, save_cache, slim
 SLEEP_MAX_DAYS = 30  # dailySleepSummariesByDate rejects longer ranges
 HRV_MAX_DAYS = 366  # hrv/daily rejects longer ranges
 SUMMARY_MAX_DAYS = 365  # v2/dailysummaries: a year per request is known to work
+VO2MAX_MAX_DAYS = 366  # maxmet/daily: 366 days apart (367 inclusive) worked, 367 apart returned 400
 WEIGHT_MAX_DAYS = 365  # weight/range: up to 3 years returned 200, 5 years returned 500
 ACTIVITIES_MAX_DAYS = 90  # no endpoint limit (it pages), but bounded so a backfill saves progress as it goes
 REFRESH_DAYS = 2  # always refetch today and yesterday: sleep/HRV/activities may not have synced yet
@@ -110,6 +111,7 @@ def sources(api):
         ("hrv", api.hrv, HRV_MAX_DAYS, store_daily("hrv")),
         ("summaries", api.daily_summaries, SUMMARY_MAX_DAYS, store_daily("summaries")),
         ("weight", api.weight, WEIGHT_MAX_DAYS, store_daily("weight")),
+        ("vo2max", api.vo2max, VO2MAX_MAX_DAYS, store_daily("vo2max")),
     ]
 
 

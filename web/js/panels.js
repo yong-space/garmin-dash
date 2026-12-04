@@ -77,6 +77,21 @@ function raceBucketsOf(spans, races) {
 }
 
 /**
+ * For values measured now and then and carried forward by the API (lactate threshold, VO2 max), whose line joins the
+ * measurements themselves, point to point: each bucket of `spans` gives its last day that is a measurement
+ * (since[day] === day), else null. The chart's first day counts as one, so the value in effect when the chart starts
+ * is a point too and the line spans the chart. `days`: the days with a value, sorted.
+ */
+function measuredDays(spans, days, since) {
+  const firstDay = iso(spans[0][0]);
+  return spans.map(([ws, we]) => [...days].reverse().find((day) => iso(ws) <= day && day <= iso(we)
+    && (since[day] === day || day === firstDay)) ?? null);
+}
+
+/** Each bucket's last day if `values` has a value in effect then, else null: what hovering a bucket names. */
+const inEffectAtEnd = (spans, values) => spans.map(([, we]) => (values[iso(we)] !== undefined ? iso(we) : null));
+
+/**
  * HTML for one horizon. `d` is the API's /api/days response for [start, end] (see main.js).
  * Options: `granularity`, the line charts' bucket (a GRANULARITIES key; buckets are calendar periods, see
  * stats.periodSpans); `keepPartialFirst` keeps a partial first bucket, starting at `start` (YTD), instead of
@@ -254,15 +269,11 @@ export function renderPanels(start, end, d,
     const unitMetres = { km: 1000, mi: 1609.344 }[du];
     const efficiency = Object.fromEntries(ltDays.map((day) => [day, (unitMetres * 60) / (m.lt_pace[day] * m.lt_hr[day])]));
     const effEdges = quantileEdges(Object.values(efficiency), 5, 0.01);
-    // The line joins the entries themselves, point to point: they're measurements of something that changes
-    // gradually, too few to average, and carrying them forward would draw steps on the days Garmin noticed. The
-    // value in effect when the chart starts is a point too, so the line spans the chart. A bucket shows its last
-    // entry; hovering any bucket names the value in effect at its end.
-    const firstDay = iso(spans[0][0]);
-    const entryIn = ([ws, we]) => [...ltDays].reverse().find((day) => iso(ws) <= day && day <= iso(we)
-      && (m.lt_since[day] === day || day === firstDay));
-    const entries = spans.map(entryIn);
-    const inEffect = spans.map(([, we]) => (m.lt_pace[iso(we)] !== undefined ? iso(we) : null));
+    // The line joins the entries themselves, point to point (see measuredDays): they're measurements of something
+    // that changes gradually, too few to average, and carrying them forward would draw steps on the days they
+    // changed. A bucket shows its last entry; hovering any bucket names the value in effect at its end.
+    const entries = measuredDays(spans, ltDays, m.lt_since);
+    const inEffect = inEffectAtEnd(spans, m.lt_pace);
     // pace is drawn negated, so a faster pace sits higher on the chart, like every other "up is better" line
     const paceW = entries.map((day) => (day ? -m.lt_pace[day] : null));
     const ltHrW = entries.map((day) => (day ? m.lt_hr[day] : null));
@@ -287,6 +298,33 @@ export function renderPanels(start, end, d,
         + heatLegend(`Efficiency &lt;${fixed(effEdges[0], 2)}`, `${fixed(effEdges[effEdges.length - 1], 2)}+ m/beat`, PALETTES.green)),
       ltLine + lineLegend([`Pace ${paceUnit}`, PALETTES.green[LINE_STEP]], ["LTHR", PALETTES.red[LINE_STEP]]),
       [m.lt_hr[last], "bpm LTHR"],
+    );
+  }
+
+  // VO2 max (running), Garmin's estimate carried forward by the API from each update, so it's drawn like the
+  // lactate threshold: the line joins the updates point to point. Precise values (one decimal), as Garmin's whole
+  // number hides most changes. The panel is left out when the range has none.
+  const vo2Days = Object.keys(m.vo2max || {}).sort();
+  let vo2Panel = "";
+  if (vo2Days.length) {
+    const last = vo2Days[vo2Days.length - 1];
+    const vo2Tip = (day) => `${fixed(m.vo2max[day], 1)} VO2 max\nas of ${shortDate(parseDay(m.vo2max_since[day]))}`;
+    const vo2Edges = quantileEdges(Object.values(m.vo2max), 5, 0.1);
+    const vo2W = measuredDays(spans, vo2Days, m.vo2max_since).map((day) => (day ? m.vo2max[day] : null));
+    const vo2Color = PALETTES.orange[LINE_STEP];
+    const vo2Line = lineChart(
+      spans, chartWidth,
+      [{ values: vo2W, color: vo2Color, ticks: axisTicks(vo2W, false, null, 1), tickFmt: tick }],
+      inEffectAtEnd(spans, m.vo2max).map((day) => (day ? vo2Tip(day) : "—")),
+      { unit: granularity, bridge: true },
+    );
+    vo2Panel = panel(
+      "vo2",
+      fixed(m.vo2max[last], 1), "VO2 max",
+      `(${signed(m.vo2max[last] - m.vo2max[vo2Days[0]], 1)})`, // over the range
+      H(() => heatmap(start, end, m.vo2max, vo2Edges, PALETTES.orange, (v, day) => vo2Tip(day))
+        + heatLegend(`VO2 max &lt;${fixed(vo2Edges[0], 1)}`, `${fixed(vo2Edges[vo2Edges.length - 1], 1)}+`, PALETTES.orange)),
+      vo2Line + lineLegend(["VO2 max ml/kg/min", vo2Color]),
     );
   }
 
@@ -321,6 +359,7 @@ export function renderPanels(start, end, d,
       "run-types", // the heatmap legend shares hidden choices with the daily columns
     ),
     ltPanel,
+    vo2Panel,
     panel(
       "hrv",
       `${fixed(hrvAvg, 0)} ms`, "overnight HRV", "",
