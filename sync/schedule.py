@@ -113,50 +113,76 @@ class Scheduler:
         return {s: w for s, w in (webhooks or {}).items() if w["requested"] != self.handled.get(s)}
 
     def due(self, now, webhooks=None):
-        """The set of sources (and "profile") a sync at `now` (epoch) should refresh, given the latest webhooks;
-        empty when nothing is due."""
+        """The sources (and "profile") a sync at `now` (epoch) should refresh, given the latest webhooks, each with
+        why, for the log: {source: "startup" | "scheduled" | "webhook" | "... and webhook"}; empty when nothing is
+        due."""
         if not self.started:
-            due = set(self.enabled)
+            due = dict.fromkeys(self.enabled, "startup")
         else:
-            due = set()
+            due = {}
             for source in self.enabled:
                 slot = latest_slot(now, *self.plan[source])
                 if slot is None or self.done.get(source) == local(slot).date():  # that day's value is in
                     continue
                 if self.tried.get(source, float("-inf")) < slot:
-                    due.add(source)
-        return due | set(self.new_webhooks(webhooks))  # whether or not today's value is in
+                    due[source] = "scheduled"
+        for source in self.new_webhooks(webhooks):  # whether or not today's value is in
+            due[source] = f"{due[source]} and webhook" if source in due else "webhook"
+        return due
 
     def tick(self, cache_path, api, now, due, webhooks=None, log=print):
         """One sync of `due` (as due() returned it, not empty), then VO2 max if the activities brought new data.
-        Returns {source: changed} for each source fetched (see backfill.sync). Raises on failure."""
+        Returns ({source: changed} for each source fetched (see backfill.sync), {source: why} for each source
+        fetched or due, for describe()). Raises on failure."""
         today = local(now).date()
+        why = dict(due)
         with locked(cache_path):
             cache = load_cache(cache_path)
             save = lambda: save_cache(cache_path, cache)  # noqa: E731
-            only = self.enabled | due
-            fetched = sync(api, cache, history_start(today), today, log=log, save=save, due=due, only=only)
+            only = self.enabled | set(due)
+            fetched = sync(api, cache, history_start(today), today, log=log, save=save, due=set(due), only=only)
             if "vo2max" not in due and fetched.get("activities"):
                 log("new activity data: refreshing VO2 max")
                 fetched.update(sync(api, cache, history_start(today), today, log=log, save=save, due={"vo2max"},
                                     only=only | {"vo2max"}))
+                why["vo2max"] = "after new activities"
             for source in DAILY_VALUES:
                 value = cache[source].get(today.isoformat())  # slimmed: no value is null or {}
-                if value and (source != "weight" or complete(value)):
+                if value and (source != "weight" or complete(value)) and self.done.get(source) != today:
                     self.done[source] = today
-        refreshed = due | set(fetched)
+                    self._note_done(source, log)
+        for source in fetched:
+            why.setdefault(source, "backfill")  # days before today missing from the cache
+        refreshed = set(due) | set(fetched)
         for source in refreshed:
             self.tried[source] = now
         for source, webhook in self.new_webhooks(webhooks).items():
             if source in refreshed:
                 self.handled[source] = webhook["requested"]
         self.started = True
-        return fetched
+        return fetched, why
+
+    def _note_done(self, source, log):
+        """Log that today's value for `source` is in: no more scheduled syncs today, if it has a schedule."""
+        if source == "weight":
+            note = "weight: today's weigh-in has weight and body fat; later readings are ignored"
+        elif source in self.enabled:
+            note = f"{source}: today's value is in"
+        else:
+            return
+        if source in self.enabled:
+            note += f"; no more scheduled syncs until {self.plan[source][1]:%H:%M} tomorrow"
+        log(note)
 
 
-def describe(fetched):
-    """The sources a sync fetched, for the log: "activities (new data), vo2max"."""
-    return ", ".join(f"{s} (new data)" if changed else s for s, changed in sorted(fetched.items())) or "nothing"
+def describe(fetched, why=None):
+    """The sources a sync fetched, for the log: "activities (new data), vo2max"; with `why` ({source: reason}, as
+    Scheduler.tick returns it), each with its reason, and "profile" too if it was due:
+    "activities (webhook, new data), profile (scheduled), vo2max (after new activities)"."""
+    if why is None:
+        return ", ".join(f"{s} (new data)" if changed else s for s, changed in sorted(fetched.items())) or "nothing"
+    sources = sorted(set(fetched) | ({"profile"} & set(why)))
+    return ", ".join(f"{s} ({why[s]}{', new data' if fetched.get(s) else ''})" for s in sources) or "nothing"
 
 
 def run_forever(cache_path, api, plan, every=CHECK_SECONDS, inbox=None, log=print, wall=time.time, wait=None,
@@ -170,11 +196,11 @@ def run_forever(cache_path, api, plan, every=CHECK_SECONDS, inbox=None, log=prin
     while checks is None or checks > 0:
         now = wall()
         latest = inbox.latest() if inbox else None
-        due = scheduler.due(now, latest) if now >= quiet_until else set()
+        due = scheduler.due(now, latest) if now >= quiet_until else {}
         if due:
             webhooks = scheduler.new_webhooks(latest)
             try:
-                fetched = scheduler.tick(cache_path, api, now, due, latest, log=log)
+                fetched, why = scheduler.tick(cache_path, api, now, due, latest, log=log)
             except Exception as e:
                 log("sync failed:\n" + traceback.format_exc().rstrip())
                 status = _record(cache_path, api, now, log, error=f"{type(e).__name__}: {e}")
@@ -183,9 +209,7 @@ def run_forever(cache_path, api, plan, every=CHECK_SECONDS, inbox=None, log=prin
                 log(f"trying again in {FAILURE_PAUSE // 60} minutes")
                 quiet_until = now + FAILURE_PAUSE
             else:
-                names = " and ".join(sorted(webhooks))
-                by = f" ({names} webhook{'s' if len(webhooks) > 1 else ''})" if webhooks else ""
-                log(f"sync ok{by}: fetched {describe(fetched)}")
+                log(f"sync ok: fetched {describe(fetched, why)}")
                 _record(cache_path, api, now, log, fetched=fetched, webhooks=webhooks)
             last_note = now
         elif now - last_note >= HEARTBEAT:

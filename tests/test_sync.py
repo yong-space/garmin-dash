@@ -710,11 +710,11 @@ class ScheduleTest(unittest.TestCase):
         """One check of the loop: what was due, syncing it if anything."""
         api.calls.clear()
         api.profiles = 0
-        due = self.scheduler.due(now, webhooks)
-        self.fetched = {}
-        if due:
-            self.fetched = self.scheduler.tick(self.path, api, now, due, webhooks, log=lambda m: None)
-        return due
+        self.due = self.scheduler.due(now, webhooks)
+        self.fetched, self.why, self.logs = {}, {}, []
+        if self.due:
+            self.fetched, self.why = self.scheduler.tick(self.path, api, now, self.due, webhooks, log=self.logs.append)
+        return set(self.due)
 
     def test_by_default_everything_syncs_every_hour(self):
         self.scheduler = Scheduler(read_plan({}))
@@ -795,11 +795,35 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(self.check(api, at(13, 5)), set())  # weight and body fat: done for today
         api.fat = False  # a later weigh-in without body fat, on a webhook
         due = self.scheduler.due(at(13, 10), {"weight": {"requested": "a"}})
-        self.assertEqual(due, {"weight"})
+        self.assertEqual(due, {"weight": "webhook"})
         self.scheduler.tick(self.path, api, at(13, 10), due, {"weight": {"requested": "a"}}, log=logs.append)
         self.assertEqual(load_cache(self.path)["weight"][DAY.isoformat()], {"weight": 72000, "bodyFat": 18.0})
         self.assertIn(f"weight {DAY}: keeping 72.00 kg, 18.0% fat, ignoring 72.00 kg, no body fat "
                       "(the day already has weight and body fat)", logs)
+
+    def test_each_source_is_logged_with_why_it_was_fetched(self):
+        self.scheduler = Scheduler(read_plan(dict(MORNINGS, SYNC_INTERVAL_ACTIVITIES="60")))
+        api = NewRuns()
+        self.check(api, at(7), {"activities": {"requested": "a"}})
+        self.assertEqual(self.due["activities"], "startup and webhook")
+        self.assertEqual(self.due["sleep"], "startup")
+        self.assertIn("sleep: today's value is in; no more scheduled syncs until 08:00 tomorrow", self.logs)
+        self.check(api, at(8, 30))
+        self.assertEqual(describe(self.fetched, self.why), "activities (scheduled), profile (scheduled)")
+        self.assertEqual(self.logs[-1], "[1/1] activities 2026-03-09 → 2026-03-10")  # no done notes again
+        api.extra = 1
+        self.check(api, at(8, 40), {"activities": {"requested": "b"}})
+        self.assertEqual(describe(self.fetched, self.why),
+                         "activities (webhook, new data), vo2max (after new activities)")  # VO2 max unchanged
+        api.extra = 0
+        self.check(api, at(9), {"activities": {"requested": "c"}})
+        self.assertEqual(self.why["activities"], "scheduled and webhook")
+        with locked(self.path):
+            cache = load_cache(self.path)
+            del cache["hrv"]["2026-03-01"]  # a past day gone from the cache
+            save_cache(self.path, cache)
+        self.check(api, at(9, 10), {"weight": {"requested": "d"}})
+        self.assertEqual(describe(self.fetched, self.why), "hrv (backfill, new data), weight (webhook)")
 
     def test_a_missed_time_is_caught_up_once(self):
         self.scheduler = Scheduler(read_plan(MORNINGS))
@@ -886,15 +910,22 @@ class RunForeverTest(unittest.TestCase):
                         wall=lambda: clock_[0], wait=wait, checks=47)  # to 08:45
             status = load_status(status_path(cache))
         syncs = [line for line in logs if line.startswith(("sync ok", "sync failed", "trying again"))]
-        self.assertEqual(syncs[0], "sync ok: fetched hrv (new data), sleep (new data), summaries (new data), "
-                                   "weight (new data)")  # 07:59: all that are on
+        self.assertEqual(syncs[0], "sync ok: fetched hrv (startup, new data), profile (startup), "
+                                   "sleep (startup, new data), summaries (startup, new data), "
+                                   "weight (startup, new data)")  # 07:59: all that are on
         self.assertTrue(syncs[1].startswith("sync failed:"))  # 08:00
         self.assertEqual(syncs[2], "trying again in 5 minutes")
-        self.assertEqual(syncs[3], "sync ok: fetched sleep")  # 08:05; HRV and resting HR were in at 07:59
-        self.assertEqual(syncs[4], "sync ok (activities webhook): fetched activities (new data), "
-                                   "vo2max (new data)")  # 08:20
-        self.assertEqual(syncs[5], "sync ok (activities and weight webhooks): fetched activities, weight")  # 08:25
+        self.assertEqual(syncs[3], "sync ok: fetched profile (scheduled), sleep (scheduled)")  # 08:05; HRV and
+        # resting HR were in at 07:59
+        self.assertEqual(syncs[4], "sync ok: fetched activities (webhook, new data), "
+                                   "vo2max (after new activities, new data)")  # 08:20
+        self.assertEqual(syncs[5], "sync ok: fetched activities (webhook), weight (webhook)")  # 08:25
         self.assertEqual(len(syncs), 6)
+        done = [line for line in logs if line.endswith("tomorrow")]
+        self.assertEqual(done, ["hrv: today's value is in; no more scheduled syncs until 08:00 tomorrow",
+                                "summaries: today's value is in; no more scheduled syncs until 08:00 tomorrow",
+                                "weight: today's weigh-in has weight and body fat; later readings are ignored; "
+                                "no more scheduled syncs until 10:05 tomorrow"])  # each once, at 07:59
         self.assertEqual(status["webhooks"]["activities"]["synced"], "2026-03-10T08:25:00+08:00")
         self.assertFalse(status["webhooks"]["activities"]["new_data"])
         self.assertEqual(status["webhooks"]["weight"]["synced"], "2026-03-10T08:25:00+08:00")
