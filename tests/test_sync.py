@@ -10,7 +10,8 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
 from api.metrics import daily_metrics
-from sync.backfill import (chunks, history_start, missing_ranges, refresh, store_activities, store_daily, sync,
+from sync.backfill import (chunks, history_start, missing_ranges, refresh, store_activities, store_daily,
+                           store_weight, sync,
                            sync_today, tidy)
 from sync.cache import load_cache, locked, save_cache, slim
 from tests.test_api import CACHE, run
@@ -315,6 +316,36 @@ class StoreTest(unittest.TestCase):
                               raw({"calendarDate": "2026-01-01", "sleepTimeSeconds": 100})])
         self.assertEqual(cache["sleep"], {"2026-01-01": {"sleepTimeSeconds": 100}})
 
+    def test_a_day_keeps_its_first_weigh_in_with_body_fat_else_its_latest(self):
+        cache, logs = {"weight": {}}, []
+        store_weight(cache, date(2026, 1, 1), date(2026, 1, 4), [
+            {"calendarDate": "2026-01-01", "weight": 72000, "bodyFat": None},
+            {"calendarDate": "2026-01-01", "weight": 71800, "bodyFat": 18.1},  # the first complete one: kept
+            {"calendarDate": "2026-01-01", "weight": 72300, "bodyFat": 18.4},
+            {"calendarDate": "2026-01-01", "weight": 72500, "bodyFat": None},
+            {"calendarDate": "2026-01-02", "weight": 72000, "bodyFat": None},
+            {"calendarDate": "2026-01-02", "weight": 72200, "bodyFat": None},  # none complete: the latest
+            {"calendarDate": None, "weight": None, "bodyFat": None},
+        ], log=logs.append)
+        self.assertEqual(cache["weight"], {"2026-01-01": {"weight": 71800, "bodyFat": 18.1},
+                                           "2026-01-02": {"weight": 72200}, "2026-01-03": None, "2026-01-04": None})
+        self.assertEqual(logs, [])  # nothing was there before
+
+    def test_a_weigh_in_with_body_fat_is_kept_whatever_comes_in_later(self):
+        full, logs = {"weight": 71800, "bodyFat": 18.1}, []
+        cache = {"weight": {"2026-01-01": dict(full), "2026-01-02": {"weight": 72000}, "2026-01-03": dict(full)}}
+        later = [{"calendarDate": "2026-01-01", "weight": 71800, "bodyFat": 18.1},
+                 {"calendarDate": "2026-01-01", "weight": 73000, "bodyFat": None},
+                 {"calendarDate": "2026-01-02", "weight": 72400, "bodyFat": 17.9},
+                 {"calendarDate": "2026-01-03", "weight": 71800, "bodyFat": 18.1}]  # the same one again
+        store_weight(cache, date(2026, 1, 1), date(2026, 1, 3), later, log=logs.append)
+        self.assertEqual(cache["weight"], {"2026-01-01": full, "2026-01-02": {"weight": 72400, "bodyFat": 17.9},
+                                           "2026-01-03": full})  # weight only, replaced
+        self.assertEqual(logs, ["weight 2026-01-01: keeping 71.80 kg, 18.1% fat, ignoring 73.00 kg, no body fat "
+                                "(the day already has weight and body fat)"])
+        store_weight(cache, date(2026, 1, 1), date(2026, 1, 1), [], log=logs.append)  # gone from Garmin: kept too
+        self.assertEqual(cache["weight"]["2026-01-01"], full)
+
     def test_tidy_drops_days_outside_the_window_and_converts_an_old_cache(self):
         cache = load_cache("/nonexistent/cache.json")
         cache["sleep"] = {"2020-12-31": raw({"sleepTimeSeconds": 1}), "null": {"calendarDate": None},
@@ -432,6 +463,18 @@ class ClientTest(unittest.TestCase):
         api = Garmin("key", log=lambda m: None, sleep=lambda s: None)
         self.assertEqual(api.vo2max(date(2026, 1, 1), date(2026, 1, 31)), [generic])
         self.assertEqual(self.seen[1], ("GET", "/metrics-service/metrics/maxmet/daily/2026-01-01/2026-01-31?sport=RUNNING"))
+
+    def test_weight_returns_every_reading_oldest_first(self):
+        day = {"summaryDate": "2026-01-03", "allWeightMetrics": [
+            {"timestampGMT": 2000, "weight": 72500.0, "bodyFat": None},
+            {"timestampGMT": 1000, "weight": 71800.0, "bodyFat": 18.1, "bmi": 22.0}]}
+        only_latest = {"summaryDate": "2026-01-04", "latestWeight": {"weight": 72000.0}}
+        self.serve([(200, "tok"), (200, {"dailyWeightSummaries": [day, only_latest]})])
+        api = Garmin("key", log=lambda m: None, sleep=lambda s: None)
+        self.assertEqual(api.weight(date(2026, 1, 1), date(2026, 1, 31)), [
+            {"calendarDate": "2026-01-03", "weight": 71800.0, "bodyFat": 18.1},
+            {"calendarDate": "2026-01-03", "weight": 72500.0, "bodyFat": None},
+            {"calendarDate": "2026-01-04", "weight": 72000.0, "bodyFat": None}])
 
     def test_client_error_fails_at_once(self):
         self.serve([(200, "tok"), (403, {"error": "forbidden"})])
@@ -663,14 +706,14 @@ class ScheduleTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path = os.path.join(tmp.name, "cache.json")
 
-    def check(self, api, now, webhook=None):
+    def check(self, api, now, webhooks=None):
         """One check of the loop: what was due, syncing it if anything."""
         api.calls.clear()
         api.profiles = 0
-        due = self.scheduler.due(now, webhook)
+        due = self.scheduler.due(now, webhooks)
         self.fetched = {}
         if due:
-            self.fetched = self.scheduler.tick(self.path, api, now, due, webhook, log=lambda m: None)
+            self.fetched = self.scheduler.tick(self.path, api, now, due, webhooks, log=lambda m: None)
         return due
 
     def test_by_default_everything_syncs_every_hour(self):
@@ -734,6 +777,30 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(self.check(api, at(8)), {"profile"})
         self.assertEqual(self.check(api, at(10, 5)), set())
 
+    def test_weight_stops_for_the_day_only_once_it_has_body_fat(self):
+        class NoFatYet(Later):
+            fat = False
+
+            def weight(self, start, end):
+                return [dict(w, bodyFat=18.0 if self.fat else None) for w in super().weight(start, end)]
+
+        self.scheduler = Scheduler(read_plan(MORNINGS))
+        api, logs = NoFatYet(), []
+        api.ready = DAILY | {"weight"}
+        self.check(api, at(8))
+        self.assertEqual(self.check(api, at(10, 5)), {"weight"})
+        self.assertEqual(self.check(api, at(11, 5)), {"weight"})  # weight only: not done
+        api.fat = True
+        self.assertEqual(self.check(api, at(12, 5)), {"weight"})
+        self.assertEqual(self.check(api, at(13, 5)), set())  # weight and body fat: done for today
+        api.fat = False  # a later weigh-in without body fat, on a webhook
+        due = self.scheduler.due(at(13, 10), {"weight": {"requested": "a"}})
+        self.assertEqual(due, {"weight"})
+        self.scheduler.tick(self.path, api, at(13, 10), due, {"weight": {"requested": "a"}}, log=logs.append)
+        self.assertEqual(load_cache(self.path)["weight"][DAY.isoformat()], {"weight": 72000, "bodyFat": 18.0})
+        self.assertIn(f"weight {DAY}: keeping 72.00 kg, 18.0% fat, ignoring 72.00 kg, no body fat "
+                      "(the day already has weight and body fat)", logs)
+
     def test_a_missed_time_is_caught_up_once(self):
         self.scheduler = Scheduler(read_plan(MORNINGS))
         api = FakeGarmin()
@@ -747,28 +814,45 @@ class ScheduleTest(unittest.TestCase):
         self.check(api, at(20))
         self.assertEqual(self.check(api, at(20, 2)), set())
         api.extra = 1
-        self.assertEqual(self.check(api, at(20, 3), {"requested": "a"}), {"activities"})
+        self.assertEqual(self.check(api, at(20, 3), {"activities": {"requested": "a"}}), {"activities"})
         self.assertEqual(set(self.fetched), {"activities", "vo2max"})  # new data: VO2 max too, though it's off
         self.assertEqual({c[0] for c in api.calls}, {"activities", "vo2max"})
-        self.assertEqual(self.check(api, at(20, 4), {"requested": "a"}), set())  # already handled
+        self.assertEqual(self.check(api, at(20, 4), {"activities": {"requested": "a"}}), set())  # already handled
 
     def test_each_webhook_fetches_once_with_no_follow_up(self):
         self.scheduler = Scheduler(read_plan({"SYNC_INTERVAL": "0"}))
         api = NewRuns()
         self.assertEqual(self.check(api, at(20)), set())  # everything off: nothing to do
         t = at(21)
-        self.assertEqual(self.check(api, t, {"requested": "a"}), {"activities"})  # the backfill: new data
-        self.assertEqual(self.check(api, t + 100, {"requested": "b"}), {"activities"})
+        self.assertEqual(self.check(api, t, {"activities": {"requested": "a"}}), {"activities"})  # the backfill: new data
+        self.assertEqual(self.check(api, t + 100, {"activities": {"requested": "b"}}), {"activities"})
         self.assertEqual(self.fetched, {"activities": False})  # nothing new...
         for later in (160, 220, 700, 3600):
-            self.assertEqual(self.check(api, t + later, {"requested": "b"}), set())  # ...and no fetching again
-        self.assertEqual(self.check(api, t + 3700, {"requested": "c"}), {"activities"})  # until the next webhook
+            self.assertEqual(self.check(api, t + later, {"activities": {"requested": "b"}}), set())  # ...and no fetching again
+        self.assertEqual(self.check(api, t + 3700, {"activities": {"requested": "c"}}), {"activities"})  # until the next webhook
 
     def test_a_webhook_before_the_first_sync_is_answered_by_it(self):
         self.scheduler = Scheduler(read_plan(MORNINGS))
         api = FakeGarmin()
-        self.assertEqual(self.check(api, at(20), {"requested": "a"}), DAILY | {"weight", "profile", "activities"})
-        self.assertEqual(self.check(api, at(20, 1), {"requested": "a"}), set())
+        self.assertEqual(self.check(api, at(20), {"activities": {"requested": "a"}}), DAILY | {"weight", "profile", "activities"})
+        self.assertEqual(self.check(api, at(20, 1), {"activities": {"requested": "a"}}), set())
+
+    def test_the_weight_webhook_fetches_weight_even_once_today_has_a_value(self):
+        self.scheduler = Scheduler(read_plan(dict(MORNINGS, SYNC_INTERVAL_WEIGHT="0")))
+        api = Later()
+        api.ready = DAILY | {"weight"}
+        self.check(api, at(8))
+        self.assertEqual(self.check(api, at(9)), set())  # weight is off, and the rest are in for today
+        hooks = {"weight": {"requested": "a"}}
+        self.assertEqual(self.check(api, at(9, 1), hooks), {"weight"})
+        self.assertEqual(set(self.fetched), {"weight"})  # the backfill (weight is off); no VO2 max: that's activities'
+        self.assertEqual(self.check(api, at(9, 2), hooks), set())  # already handled
+        hooks = {"weight": {"requested": "a"}, "activities": {"requested": "b"}}
+        self.assertEqual(self.check(api, at(9, 3), hooks), {"activities"})  # each source's webhooks are its own
+        hooks = {"weight": {"requested": "c"}, "activities": {"requested": "d"}}
+        self.assertEqual(self.check(api, at(9, 4), hooks), {"weight", "activities"})
+        self.assertIn(("weight", DAY - timedelta(days=1), DAY), api.calls)  # today and yesterday
+        self.assertEqual(self.check(api, at(9, 5), hooks), set())
 
 
 class RunForeverTest(unittest.TestCase):
@@ -793,7 +877,10 @@ class RunForeverTest(unittest.TestCase):
             def wait(seconds):
                 clock_[0] += seconds
                 if clock_[0] == at(8, 20):  # a webhook arrives
-                    inbox.post()
+                    inbox.post("activities")
+                if clock_[0] == at(8, 25):  # and another, for both
+                    inbox.post("activities")
+                    inbox.post("weight")
 
             run_forever(cache, api, read_plan(MORNINGS), every=60, inbox=inbox, log=logs.append,
                         wall=lambda: clock_[0], wait=wait, checks=47)  # to 08:45
@@ -804,14 +891,18 @@ class RunForeverTest(unittest.TestCase):
         self.assertTrue(syncs[1].startswith("sync failed:"))  # 08:00
         self.assertEqual(syncs[2], "trying again in 5 minutes")
         self.assertEqual(syncs[3], "sync ok: fetched sleep")  # 08:05; HRV and resting HR were in at 07:59
-        self.assertEqual(syncs[4], "sync ok (webhook): fetched activities (new data), vo2max (new data)")  # 08:20
-        self.assertEqual(len(syncs), 5)
-        self.assertEqual(status["webhook"]["synced"], "2026-03-10T08:20:00+08:00")
-        self.assertTrue(status["webhook"]["new_data"])
+        self.assertEqual(syncs[4], "sync ok (activities webhook): fetched activities (new data), "
+                                   "vo2max (new data)")  # 08:20
+        self.assertEqual(syncs[5], "sync ok (activities and weight webhooks): fetched activities, weight")  # 08:25
+        self.assertEqual(len(syncs), 6)
+        self.assertEqual(status["webhooks"]["activities"]["synced"], "2026-03-10T08:25:00+08:00")
+        self.assertFalse(status["webhooks"]["activities"]["new_data"])
+        self.assertEqual(status["webhooks"]["weight"]["synced"], "2026-03-10T08:25:00+08:00")
+        self.assertFalse(status["webhooks"]["weight"]["new_data"])
         self.assertEqual(status["failures_in_a_row"], 0)
         self.assertIn("sleep failed: 503", status["last_error"]["message"])
-        self.assertEqual(status["last_check"], "2026-03-10T08:40:00+08:00")  # idle heartbeat, 10 minutes on
-        self.assertEqual(status["last_ok"], "2026-03-10T08:20:00+08:00")
+        self.assertEqual(status["last_check"], "2026-03-10T08:45:00+08:00")  # idle heartbeats, every 10 minutes
+        self.assertEqual(status["last_ok"], "2026-03-10T08:25:00+08:00")
 
 
 class WebhookTest(unittest.TestCase):
@@ -837,7 +928,7 @@ class WebhookTest(unittest.TestCase):
     def test_a_post_wakes_the_loop_whatever_its_body(self):
         self.assertEqual(self.post({"x": 1})[0], 401)  # no token
         self.assertEqual(self.post({"x": 1}, secret="wrong")[0], 401)
-        self.assertIsNone(self.inbox.latest())
+        self.assertEqual(self.inbox.latest(), {})
 
         woke = threading.Event()
         waiter = threading.Thread(target=lambda: (self.inbox.wait(30), woke.set()))
@@ -846,17 +937,23 @@ class WebhookTest(unittest.TestCase):
         self.assertEqual((status, body["queued"]), (202, True))
         waiter.join(5)
         self.assertTrue(woke.is_set())  # well before the 30 seconds
-        self.assertEqual(self.inbox.latest(), {"requested": body["requested"]})
+        self.assertEqual(self.inbox.latest(), {"activities": {"requested": body["requested"]}})
         self.assertEqual(self.logs, ["webhook: fetching activities"])
+        status, weight = self.post({}, secret="s3cret", path="/webhooks/weight")
+        self.assertEqual(status, 202)
+        self.assertEqual(self.inbox.latest(), {"activities": {"requested": body["requested"]},
+                                               "weight": {"requested": weight["requested"]}})
+        self.assertEqual(self.logs[-1], "webhook: fetching weight")
         for other in (b"", b"not json", [1, 2]):  # the body doesn't matter
             again = self.post(other, secret="s3cret")
             self.assertEqual(again[0], 202)
             self.assertNotEqual(again[1]["requested"], body["requested"])  # each webhook is a new request
 
     def test_other_paths_and_big_bodies_are_refused(self):
-        self.assertEqual(self.post({"x": 1}, secret="s3cret", path="/api/days")[0], 404)
+        for path in ("/api/days", "/webhooks/sleep", "/webhooks/", "/webhooks", "/weight"):
+            self.assertEqual(self.post({"x": 1}, secret="s3cret", path=path)[0], 404)
         self.assertEqual(self.post({"pad": "x" * 70000}, secret="s3cret")[0], 413)
-        self.assertIsNone(self.inbox.latest())
+        self.assertEqual(self.inbox.latest(), {})
 
 
 if __name__ == "__main__":

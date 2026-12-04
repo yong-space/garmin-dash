@@ -8,8 +8,9 @@ A one-off sync refreshes every source, whatever the schedule says. --refetch-act
 that source from START to END (inclusive; END defaults to START) again, replacing what's cached, e.g. after editing
 an activity or deleting a weigh-in in Garmin Connect. --loop runs until stopped, syncing each source as SYNC_INTERVAL,
 SYNC_START and their per-source overrides say (schedule.read_plan); with --webhook-port and SYNC_WEBHOOK_SECRET set,
-it also listens on PORT for the activities webhook, which wakes it at once (webhook.py). Dates, schedules and log
-times are local (times.py). Every sync, one-off or a tick, is noted in sync_status.json beside the cache (status.py).
+it also listens on PORT for the activities and weight webhooks, which wake it at once (webhook.py). Dates, schedules
+and log times are local (times.py). Every sync, one-off or a tick, is noted in sync_status.json beside the cache
+(status.py).
 """
 
 import argparse
@@ -24,7 +25,7 @@ from .client import Garmin, read_api_key
 from .schedule import describe, describe_plan, read_plan, run_forever
 from .status import record
 from .times import stamp
-from .webhook import Inbox, serve
+from .webhook import SOURCES as WEBHOOKS, Inbox, serve
 
 REFETCHABLE = ("activities", "weight")  # sources with a --refetch-SOURCE flag
 
@@ -45,7 +46,7 @@ def main():
     ap.add_argument("--loop", action="store_true",
                     help="keep running, syncing each source on its schedule (SYNC_INTERVAL, SYNC_START; sync/schedule.py)")
     ap.add_argument("--webhook-port", type=int, metavar="PORT",
-                    help="with --loop and SYNC_WEBHOOK_SECRET: listen on PORT for the activities webhook")
+                    help="with --loop and SYNC_WEBHOOK_SECRET: listen on PORT for the activities and weight webhooks")
     args = ap.parse_args()
     today = sync_today()
     refetch = {}
@@ -85,7 +86,7 @@ def main():
         if args.webhook_port and secret:
             inbox = Inbox()
             serve(inbox, secret, args.webhook_port, log=log)
-        hooks = f"activities webhook on port {args.webhook_port}" if inbox else "activities webhook off"
+        hooks = f"webhooks on port {args.webhook_port} ({', '.join(WEBHOOKS)})" if inbox else "webhooks off"
         log(f"sync loop started: {describe_plan(plan)}; {hooks}")
         run_forever(args.cache, api, plan, inbox=inbox, log=log)
     try:

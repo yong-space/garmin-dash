@@ -212,13 +212,15 @@ class Garmin:
         return [entry["generic"] for entry in data if entry.get("generic")]
 
     def weight(self, start, end):
-        """One {calendarDate, weight (grams), bodyFat (%)} per day, from that day's latest reading."""
+        """One {calendarDate, weight (grams), bodyFat (%)} per reading, each day's oldest first (backfill.store_weight
+        picks the one to keep)."""
         data = self.get(
             f"/weight-service/weight/range/{start.isoformat()}/{end.isoformat()}", {"includeAll": "true"}
         ) or {}
         out = []
         for day in data.get("dailyWeightSummaries") or []:
             readings = day.get("allWeightMetrics") or [day.get("latestWeight") or {}]
-            latest = max(readings, key=lambda m: m.get("timestampGMT") or 0)
-            out.append({"calendarDate": day["summaryDate"], "weight": latest.get("weight"), "bodyFat": latest.get("bodyFat")})
+            for reading in sorted(readings, key=lambda m: m.get("timestampGMT") or 0):
+                out.append({"calendarDate": day["summaryDate"], "weight": reading.get("weight"),
+                            "bodyFat": reading.get("bodyFat")})
         return out

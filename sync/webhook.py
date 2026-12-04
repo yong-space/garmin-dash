@@ -1,10 +1,12 @@
-"""The activities trigger: a webhook received by the sync process itself, which wakes the loop to fetch activities.
+"""The triggers: webhooks received by the sync process itself, each waking the loop to fetch one source.
 
     POST /webhooks/activities   Authorization: Bearer <SYNC_WEBHOOK_SECRET>   (any body, or none: it's ignored)
+    POST /webhooks/weight       (the same)
 
-Post to it whenever a new activity is likely to be in Garmin Connect (from another service's webhook, say). It
-answers 202 and the loop (schedule.py) fetches activities straight away. A bad token is 401. The listener runs on its
-own port (--webhook-port), apart from the dashboard's, and only with a secret set.
+Post to one whenever new data for its source is likely to be in Garmin Connect (from another service's webhook, say:
+a new activity, a new weigh-in). It answers 202 and the loop (schedule.py) fetches that source straight away. A bad
+token is 401. The listener runs on its own port (--webhook-port), apart from the dashboard's, and only with a secret
+set.
 """
 
 import hmac
@@ -14,28 +16,29 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAX_BYTES = 64 * 1024  # a larger body is refused rather than read
-PATH = "/webhooks/activities"
+SOURCES = ("activities", "weight")  # each has a webhook at /webhooks/<source>
 
 
 class Inbox:
-    """The latest trigger, for the loop: post() stores it and wakes wait()."""
+    """The latest trigger for each source, for the loop: post() stores one and wakes wait()."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._event = threading.Event()
-        self._latest = None
+        self._latest = {}
 
-    def post(self):
-        """Store a trigger as {"requested": time (unique per trigger)}, and wake the loop."""
+    def post(self, source):
+        """Store a trigger for `source` as {"requested": time (unique per trigger)}, and wake the loop."""
         webhook = {"requested": datetime.now(timezone.utc).isoformat()}  # to the microsecond
         with self._lock:
-            self._latest = webhook
+            self._latest[source] = webhook
         self._event.set()
         return webhook
 
     def latest(self):
+        """{source: its latest trigger}, for the sources that have had one."""
         with self._lock:
-            return self._latest
+            return dict(self._latest)
 
     def wait(self, timeout):
         """Sleep up to `timeout` seconds, returning early when a trigger arrives."""
@@ -69,12 +72,13 @@ def make_handler(inbox, secret, log):
                 self.close_connection = True  # the body isn't read, so the connection can't be reused
                 if length > MAX_BYTES:
                     return self._json(413, {"error": "body too large"})
-            if self.path != PATH:
+            source = self.path.removeprefix("/webhooks/")
+            if self.path == source or source not in SOURCES:
                 return self._json(404, {"error": "not found"})
             if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), expected):
                 return self._json(401, {"error": "bad or missing Authorization"})
-            webhook = inbox.post()
-            log("webhook: fetching activities")
+            webhook = inbox.post(source)
+            log(f"webhook: fetching {source}")
             return self._json(202, {"queued": True, "requested": webhook["requested"]})
 
         def do_GET(self):

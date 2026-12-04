@@ -59,7 +59,7 @@ def history_start(today, months=HISTORY_MONTHS):
     return horizon_start - timedelta(days=horizon_start.weekday())
 
 
-def store_activities(cache, start, end, activities):
+def store_activities(cache, start, end, activities, log=print):
     """Record [start, end] as fetched: each day gets its activities in start order (replacing any with the same
     id), slimmed (see cache.KEEP), else []. Garmin lists them newest first, and startTimeLocal isn't kept."""
     acts = cache["activities"]
@@ -73,7 +73,7 @@ def store_activities(cache, start, end, activities):
 def store_daily(name):
     """A store for a per-day source: each day in [start, end] gets its item, slimmed, else None.
     Items without a date (Garmin sometimes sends an all-null placeholder) are skipped."""
-    def store(cache, start, end, items):
+    def store(cache, start, end, items, log=print):
         days = cache[name]
         for d in daterange(start, end):
             days[d.isoformat()] = None
@@ -81,6 +81,37 @@ def store_daily(name):
             if item.get("calendarDate"):
                 days[item["calendarDate"]] = slim(name, item)
     return store
+
+
+def complete(weigh_in):
+    """Whether a cached weigh-in has both weight and body fat."""
+    return bool(weigh_in) and weigh_in.get("weight") is not None and weigh_in.get("bodyFat") is not None
+
+
+def _describe_weigh_in(w):
+    fat = f", {w['bodyFat']}% fat" if w.get("bodyFat") is not None else ", no body fat"
+    return f"{w['weight'] / 1000:.2f} kg{fat}" if w.get("weight") is not None else "no weight"
+
+
+def store_weight(cache, start, end, readings, log=print):
+    """Record [start, end] of weight as fetched, from `readings` (client.Garmin.weight: any number per day, oldest
+    first). A day that already has weight and body fat keeps it whatever comes in, logging a newer reading that
+    differs; otherwise it gets its first reading with both, else its latest, else None. --refetch-weight drops the
+    days first, so it replaces even complete ones."""
+    days, by_day = cache["weight"], {}
+    for r in readings:
+        if r.get("calendarDate"):
+            by_day.setdefault(r["calendarDate"], []).append(slim("weight", r))
+    for d in daterange(start, end):
+        key = d.isoformat()
+        incoming = [r for r in by_day.get(key, []) if r]
+        if complete(days.get(key)):
+            if incoming and incoming[-1] != days[key]:
+                log(f"weight {key}: keeping {_describe_weigh_in(days[key])}, ignoring "
+                    f"{_describe_weigh_in(incoming[-1])} (the day already has weight and body fat)")
+            continue
+        full = [r for r in incoming if complete(r)]
+        days[key] = full[0] if full else incoming[-1] if incoming else None
 
 
 DAY_KEY = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -111,7 +142,7 @@ def sources(api):
         ("sleep", api.sleep, SLEEP_MAX_DAYS, store_daily("sleep")),
         ("hrv", api.hrv, HRV_MAX_DAYS, store_daily("hrv")),
         ("summaries", api.daily_summaries, SUMMARY_MAX_DAYS, store_daily("summaries")),
-        ("weight", api.weight, WEIGHT_MAX_DAYS, store_daily("weight")),
+        ("weight", api.weight, WEIGHT_MAX_DAYS, store_weight),
         ("vo2max", api.vo2max, VO2MAX_MAX_DAYS, store_daily("vo2max")),
     ]
 
@@ -167,7 +198,7 @@ def sync(api, cache, start, end, log=print, save=lambda: None, refetch=None, due
     for n, (name, fetch, store, cs, ce) in enumerate(work, 1):
         log(f"[{n}/{len(work)}] {name} {cs} → {ce}")
         before = _days_data(cache[name], cs, ce)
-        store(cache, cs, ce, fetch(cs, ce))
+        store(cache, cs, ce, fetch(cs, ce), log)
         fetched[name] = fetched.get(name, False) or _days_data(cache[name], cs, ce) != before
         save()
     if not work:

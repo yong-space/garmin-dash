@@ -9,7 +9,7 @@ sync_status.json, in the cache file's directory (api/server.py finds it the same
      "last_error": {"at": time, "message": "..."},   (kept after it recovers, so the latest failure stays visible)
      "sources": {source: {"fetched": time, "changed": time}},  (last fetched, and last fetched with new data)
      "token": {"issued": time, "expires": time, "rejected": time},  (rejected: the last 401, if any)
-     "webhook": {"requested": time, "synced": time, "new_data": bool}}  (the last one acted on)
+     "webhooks": {source: {"requested": time, "synced": time, "new_data": bool}}}  (the last one acted on, per source)
 
 Times are ISO, local with their offset (times.py). Every sync updates it, the loop's ticks and one-off runs alike,
 under the cache lock and atomically (temp file + rename), like the cache.
@@ -59,9 +59,10 @@ def heartbeat(cache_path, now):
     return _update(cache_path, lambda status: status.update(last_check=stamp(now)))
 
 
-def record(cache_path, api, now, fetched=None, error=None, webhook=None):
-    """Note one sync in the status file: a success, with {source: changed} as sync() returns it (and the webhook it
-    answered, if any), or a failure, with its message. `now` is epoch seconds. Returns the status."""
+def record(cache_path, api, now, fetched=None, error=None, webhooks=None):
+    """Note one sync in the status file: a success, with {source: changed} as sync() returns it (and the webhooks it
+    answered, {source: webhook}, if any), or a failure, with its message. `now` is epoch seconds. Returns the
+    status."""
     def change(status):
         at = stamp(now)
         status["last_check"] = status["last_tick"] = at
@@ -73,8 +74,10 @@ def record(cache_path, api, now, fetched=None, error=None, webhook=None):
                 entry["fetched"] = at
                 if changed:
                     entry["changed"] = at
-            if webhook:
-                status["webhook"] = {**webhook, "synced": at, "new_data": bool((fetched or {}).get("activities"))}
+            status.pop("webhook", None)  # the format before there was more than one webhook
+            for source, webhook in (webhooks or {}).items():
+                status.setdefault("webhooks", {})[source] = {**webhook, "synced": at,
+                                                             "new_data": bool((fetched or {}).get(source))}
         else:
             status["failures_in_a_row"] = status.get("failures_in_a_row", 0) + 1
             status["failing_since"] = status.get("failing_since") or at

@@ -1,7 +1,7 @@
 # One pod, one container, sharing the cache volume:
 #   sync  a long-running loop that fetches from Garmin into /data/garmin_cache.json on a schedule
 #   api   serves the cache as JSON at /api/* and the frontend (web/) at /, on :8080
-#   the sync also listens for the activities webhook on :8090 (in-cluster only: the Service, not the ingress)
+#   the sync also listens for the activities and weight webhooks on :8090 (in-cluster only: the Service, not the ingress)
 # The code is mounted from five ConfigMaps (garmin-dash-sync, -api, -web, -web-css, -web-js) that deploy.sh
 # builds from the source directories; it applies this file and restarts the pod. Deploy with ./deploy.sh.
 # Nothing here exposes it outside the cluster: add your own ingress (k8s/*.local.yaml is applied too, and gitignored).
@@ -53,7 +53,7 @@ spec:
           args:
             - |
               # sync in the background: one process syncing each source on its schedule (SYNC_INTERVAL, SYNC_START;
-              # sync/schedule.py), and woken at once by the activities webhook on :8090 (sync/webhook.py);
+              # sync/schedule.py), and woken at once by the webhooks on :8090 (sync/webhook.py);
               # restarted a minute after it ever exits. The api, which also serves the frontend, runs in the
               # foreground so the container lives and dies with it.
               while true; do
@@ -73,7 +73,7 @@ spec:
                 secretKeyRef:
                   name: garmin-key
                   key: GARMIN_KEY
-            - name: SYNC_WEBHOOK_SECRET  # the activities webhook's bearer token; without it, the webhook is off
+            - name: SYNC_WEBHOOK_SECRET  # the webhooks' bearer token; without it, they're off
               valueFrom:
                 secretKeyRef:
                   name: garmin-dash-webhook
@@ -148,6 +148,6 @@ spec:
     - name: http
       port: 80
       targetPort: http
-    - name: webhook  # the activities webhook, for callers inside the cluster
+    - name: webhook  # the activities and weight webhooks, for callers inside the cluster
       port: 8090
       targetPort: webhook
